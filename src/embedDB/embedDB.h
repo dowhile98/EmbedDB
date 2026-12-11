@@ -266,6 +266,7 @@ typedef struct {
     uint32_t rlcPhysicalStartingPage;                                     /* Physical page number for the starting page of the record-level consistency pages */
     id_t currentVarLoc;                                                   /* Current variable address offset to write at (bytes from beginning of file) */
     void *buffer;                                                         /* Pre-allocated memory buffer for use by algorithm */
+    uint32_t bufferSizeInBytes;                                           /* Optional buffer size in bytes for bounds validation (0 = unchecked) */
     spline *spl;                                                          /* Spline model */
     uint32_t numSplinePoints;                                             /* Number of spline points to allocate */
     int32_t indexMaxError;                                                /* Max error for indexing structure (Spline or PGM) */
@@ -522,6 +523,21 @@ void embedDBResetStats(embedDBState *state);
  * @param	state	embedDB state structure
  */
 void embedDBClose(embedDBState *state);
+
+/**
+ * @brief	Unaligned-safe unsigned 32-bit key/data comparator.
+ */
+int8_t embedDBCompareUInt32(void *a, void *b);
+
+/**
+ * @brief	Unaligned-safe unsigned 64-bit key/data comparator.
+ */
+int8_t embedDBCompareUInt64(void *a, void *b);
+
+/**
+ * @brief	Unaligned-safe signed 32-bit key/data comparator.
+ */
+int8_t embedDBCompareInt32(void *a, void *b);
 
 #ifdef __cplusplus
 }

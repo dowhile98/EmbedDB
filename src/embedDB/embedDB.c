@@ -174,6 +174,26 @@ void *embedDBGetMaxKey(embedDBState *state, void *buffer) {
  * @return  Return 0 if success. Non-zero value if error.
  */
 int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
+    if (state == NULL || state->buffer == NULL || state->fileInterface == NULL || state->pageSize == 0) {
+        return -1;
+    }
+
+    if (state->bufferSizeInBytes != 0U) {
+        uint32_t requiredPages = 2U;
+        if (EMBEDDB_USING_INDEX(state->parameters)) {
+            requiredPages += 2U;
+        }
+        if (EMBEDDB_USING_VDATA(state->parameters)) {
+            requiredPages += 2U;
+        }
+        if (state->bufferSizeInBytes < requiredPages * (uint32_t)state->pageSize) {
+#ifdef PRINT_ERRORS
+            printf("ERROR: Pre-allocated page buffer is smaller than required pages.\n");
+#endif
+            return -1;
+        }
+    }
+
     if (state->keySize > 8) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Key size is too large. Max key size is 8 bytes.\n");
@@ -1770,7 +1790,12 @@ int8_t embedDBFlushVar(embedDBState *state) {
         return -1;
     }
 
-    state->fileInterface->flush(state->varFile);
+    if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->varFile) != 1) {
+#ifdef PRINT_ERRORS
+        printf("Failed to flush variable data file during embedDBFlushVar.");
+#endif
+        return -1;
+    }
     // init new buffer
     initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
     // determine how many bytes are left
@@ -1799,7 +1824,12 @@ int8_t embedDBFlush(embedDBState *state) {
         return -1;
     }
 
-    state->fileInterface->flush(state->dataFile);
+    if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->dataFile) != 1) {
+#ifdef PRINT_ERRORS
+        printf("Failed to flush data file during embedDBFlush.");
+#endif
+        return -1;
+    }
 
     indexPage(state, pageNum);
 
@@ -1820,7 +1850,12 @@ int8_t embedDBFlush(embedDBState *state) {
             return -1;
         }
 
-        state->fileInterface->flush(state->indexFile);
+        if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->indexFile) != 1) {
+#ifdef PRINT_ERRORS
+            printf("Failed to flush index file during embedDBFlush.");
+#endif
+            return -1;
+        }
 
         /* Reinitialize buffer */
         initBufferPage(state, EMBEDDB_INDEX_WRITE_BUFFER);
@@ -2472,4 +2507,28 @@ void embedDBClose(embedDBState *state) {
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         embeddb_cleanup_spline(state);
     }
+}
+
+int8_t embedDBCompareUInt32(void *a, void *b) {
+    uint32_t va;
+    uint32_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+}
+
+int8_t embedDBCompareUInt64(void *a, void *b) {
+    uint64_t va;
+    uint64_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+}
+
+int8_t embedDBCompareInt32(void *a, void *b) {
+    int32_t va;
+    int32_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
 }
