@@ -957,7 +957,7 @@ void sumAdd(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const voi
     uint8_t colNum = *((uint8_t*)aggFunc->state + sizeof(int64_t));
     int8_t colSize = inputSchema->columnSizes[colNum];
     int8_t isSigned = embedDB_IS_COL_SIGNED(colSize);
-    colSize = min(abs(colSize), sizeof(int64_t));
+    colSize = EMBEDDB_MIN(abs(colSize), sizeof(int64_t));
     void* colPos = (int8_t*)recordBuffer + getColOffsetFromSchema(inputSchema, colNum);
     if (isSigned) {
         // Get val to sum from record

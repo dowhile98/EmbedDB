@@ -98,7 +98,7 @@ void initBufferPage(embedDBState *state, int pageNum) {
     if (pageNum != EMBEDDB_VAR_WRITE_BUFFER(state->parameters)) {
         /* Initialize header key min. Max and sum is already set to zero by the
          * for-loop above */
-        void *min = EMBEDDB_GET_MIN_KEY(buf);
+        void *min = EMBEDDB_GET_MIN_KEY(buf, state);
         /* Initialize min to all 1s */
         for (i = 0; i < state->keySize; i++) {
             ((int8_t *)min)[i] = 1;
@@ -1097,7 +1097,7 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
                 memcpy(ptr, data, state->dataSize);
         } else {
             /* First record inserted */
-            ptr = EMBEDDB_GET_MIN_KEY(state->buffer);
+            ptr = EMBEDDB_GET_MIN_KEY(state->buffer, state);
             memcpy(ptr, key, state->keySize);
             ptr = EMBEDDB_GET_MAX_KEY(state->buffer, state);
             memcpy(ptr, key, state->keySize);
@@ -1251,7 +1251,7 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
     int amtWritten = 0;
     while (length > 0) {
         // Copy data into the buffer. Write the min of the space left in this page and the remaining length of the data
-        uint16_t amtToWrite = min(state->pageSize - state->currentVarLoc % state->pageSize, length);
+        uint16_t amtToWrite = EMBEDDB_MIN(state->pageSize - state->currentVarLoc % state->pageSize, length);
         memcpy((uint8_t *)buf + (state->currentVarLoc % state->pageSize), (uint8_t *)variableData + amtWritten, amtToWrite);
         length -= amtToWrite;
         amtWritten += amtToWrite;
@@ -1405,6 +1405,7 @@ int8_t binarySearch(embedDBState *state, void *buffer, void *key) {
             return 0;
         }
     }
+    return (first == last) ? 0 : -1;
 }
 
 int8_t splineSearch(embedDBState *state, void *buffer, void *key) {
@@ -1617,7 +1618,7 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
         splineFind(state->spl, it->minKey, state->compareKey, &location, &lowbound, &highbound);
 
         // Use the low bound as the start for our search
-        it->nextDataPage = max(lowbound, state->minDataPageId);
+        it->nextDataPage = EMBEDDB_MAX(lowbound, state->minDataPageId);
     } else {
         it->nextDataPage = state->minDataPageId;
     }
@@ -1951,7 +1952,7 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
     uint32_t amtRead = 0;
     while (amtRead < length && stream->bytesRead < stream->totalBytes) {
         uint16_t pageOffset = stream->fileOffset % state->pageSize;
-        uint32_t amtToRead = min(stream->totalBytes - stream->bytesRead, min(state->pageSize - pageOffset, length - amtRead));
+        uint32_t amtToRead = EMBEDDB_MIN(stream->totalBytes - stream->bytesRead, EMBEDDB_MIN(state->pageSize - pageOffset, length - amtRead));
         memcpy((int8_t *)buffer + amtRead, (int8_t *)varDataBuf + pageOffset, amtToRead);
         amtRead += amtToRead;
         stream->bytesRead += amtToRead;
@@ -2079,8 +2080,8 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
         if (!eraseSuccess) {
 #ifdef PRINT_ERRORS
             printf("Failed to erase block starting at physical page %i in the data file.", state->nextRLCPhysicalPageLocation);
-            return -2;
 #endif
+            return -2;
         }
     }
 
@@ -2211,7 +2212,7 @@ id_t writeVariablePage(embedDBState *state, void *buffer) {
     // Write to file
     uint32_t val = state->fileInterface->write(buffer, physicalPageId, state->pageSize, state->varFile);
     if (val == 0) {
-#ifndef PRINT
+#ifdef PRINT_ERRORS
         printf("Failed to write vardata page: %i\n", state->nextVarPageId);
 #endif
         return -1;

@@ -77,35 +77,25 @@ typedef uint16_t count_t;
 /* Offsets with header */
 #define EMBEDDB_COUNT_OFFSET 4
 #define EMBEDDB_BITMAP_OFFSET 6
-// #define EMBEDDB_MIN_OFFSET		8
+#define EMBEDDB_MIN_OFFSET_STATE(y) (EMBEDDB_BITMAP_OFFSET + (EMBEDDB_USING_INDEX((y)->parameters) ? (y)->bitmapSize : 0))
 #define EMBEDDB_MIN_OFFSET 14
 #define EMBEDDB_IDX_HEADER_SIZE 16
 
 #define EMBEDDB_NO_VAR_DATA UINT32_MAX
 
-#ifdef max
-#undef max
-#endif
-
-#ifdef min
-#undef min
-#endif
-
-#if !defined(ARDUINO) || defined(DIST)
-#define max(a, b) ((a) > (b) ? (a) : (b))
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#endif
+#define EMBEDDB_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define EMBEDDB_MIN(a, b) ((a) < (b) ? (a) : (b))
 
 #define EMBEDDB_GET_COUNT(x) *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET))
 #define EMBEDDB_INC_COUNT(x) *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET)) = *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET)) + 1
 
 #define EMBEDDB_GET_BITMAP(x) ((void *)((int8_t *)x + EMBEDDB_BITMAP_OFFSET))
 
-#define EMBEDDB_GET_MIN_KEY(x) ((void *)((int8_t *)x + EMBEDDB_MIN_OFFSET))
-#define EMBEDDB_GET_MAX_KEY(x, y) ((void *)((int8_t *)x + EMBEDDB_MIN_OFFSET + y->keySize))
+#define EMBEDDB_GET_MIN_KEY(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y)))
+#define EMBEDDB_GET_MAX_KEY(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y) + (y)->keySize))
 
-#define EMBEDDB_GET_MIN_DATA(x, y) ((void *)((int8_t *)x + EMBEDDB_MIN_OFFSET + y->keySize * 2))
-#define EMBEDDB_GET_MAX_DATA(x, y) ((void *)((int8_t *)x + EMBEDDB_MIN_OFFSET + y->keySize * 2 + y->dataSize))
+#define EMBEDDB_GET_MIN_DATA(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y) + (y)->keySize * 2))
+#define EMBEDDB_GET_MAX_DATA(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y) + (y)->keySize * 2 + (y)->dataSize))
 
 #define EMBEDDB_DATA_WRITE_BUFFER 0
 #define EMBEDDB_DATA_READ_BUFFER 1
