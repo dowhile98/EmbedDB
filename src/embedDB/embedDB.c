@@ -44,7 +44,9 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef EMBEDDB_DISABLE_ACTIVE_RULES
 #include "query-interface/activeRules.h"
+#endif
 
 #if defined(ARDUINO)
 #include "serial_c_iface.h"
@@ -1124,9 +1126,14 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
         }
         return writeTemporaryPage(state, state->buffer);
     }
-    if (state->rules != NULL && state->rules[0] != NULL) {
+    if (state->onInsert != NULL) {
+        state->onInsert(state, key, data);
+    }
+#ifndef EMBEDDB_DISABLE_ACTIVE_RULES
+    else if (state->rules != NULL && state->rules[0] != NULL) {
         executeRules(state, key, data);
     }
+#endif
 
     return 0;
 }
