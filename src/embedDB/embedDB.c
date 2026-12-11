@@ -374,9 +374,9 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
     /* This will become zero if there is no more to read */
     int8_t moreToRead = !(readPage(state, physicalPageId));
 
-    /* this handles the case where the first page may have been erased, so has junk data and we actually need to start from the second page */
+    /* this handles the case where the first page may have been erased, so has junk data and we actually need to start from the second block */
     uint32_t i = 0;
-    int8_t numRecords = 0;
+    count_t numRecords = 0;
     while (moreToRead && i < 2) {
         memcpy(&logicalPageId, buffer, sizeof(id_t));
         validData = logicalPageId % state->numDataPages == count;
@@ -384,10 +384,8 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
         if (validData && numRecords > 0 && numRecords < state->maxRecordsPerPage + 1) {
             hasData = true;
             maxLogicalPageId = logicalPageId;
-            physicalPageId++;
             updateMaximumError(state, buffer);
-            count++;
-            i = 2;
+            break;
         } else {
             physicalPageId += blockSize;
             count += blockSize;
@@ -396,23 +394,43 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
         i++;
     }
 
-    /* if we have no valid data, we just have an empty file can can start from the scratch */
+    /* if we have no valid data, we just have an empty file and can start from scratch */
     if (!hasData)
         return 0;
 
-    while (moreToRead && count < state->numDataPages) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == count;
-        if (validData && logicalPageId == maxLogicalPageId + 1) {
-            maxLogicalPageId = logicalPageId;
-            physicalPageId++;
-            updateMaximumError(state, buffer);
-            moreToRead = !(readPage(state, physicalPageId));
-            count++;
-        } else {
-            break;
+    /* Binary search over [firstValidPhys + 1, numDataPages - 1] for the highest contiguous logicalPageId */
+    id_t firstValidPhys = physicalPageId;
+    id_t firstLogical = maxLogicalPageId;
+    id_t maxPhysicalPageId = firstValidPhys;
+    if (firstValidPhys + 1 < state->numDataPages) {
+        id_t lo = firstValidPhys + 1;
+        id_t hi = state->numDataPages - 1;
+        while (lo <= hi) {
+            id_t mid = lo + (hi - lo) / 2;
+            if (readPage(state, mid) == 0) {
+                memcpy(&logicalPageId, buffer, sizeof(id_t));
+                numRecords = EMBEDDB_GET_COUNT(buffer);
+                id_t expectedLogical = firstLogical + (mid - firstValidPhys);
+                if (logicalPageId == expectedLogical &&
+                    logicalPageId % state->numDataPages == mid &&
+                    numRecords > 0 && numRecords <= state->maxRecordsPerPage) {
+                    maxPhysicalPageId = mid;
+                    maxLogicalPageId = logicalPageId;
+                    updateMaximumError(state, buffer);
+                    lo = mid + 1;
+                    continue;
+                }
+            }
+            if (mid == 0) {
+                break;
+            }
+            hi = mid - 1;
         }
     }
+
+    physicalPageId = maxPhysicalPageId + 1;
+    count = physicalPageId;
+    moreToRead = (physicalPageId < state->numDataPages) && (readPage(state, physicalPageId) == 0);
 
     /*
      * Now we need to find where the page with the smallest key that is still valid.
@@ -423,24 +441,21 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
     /* check if data exists at this location */
     if (moreToRead && count < state->numDataPages) {
         /* find where the next block boundary is */
-        id_t pagesToBlockBoundary = blockSize - (count % blockSize);
+        id_t pagesToBlockBoundary = (blockSize - (count % blockSize)) % blockSize;
 
         /* go to the next block boundary */
         physicalPageId = (physicalPageId + pagesToBlockBoundary) % state->numDataPages;
         moreToRead = !(readPage(state, physicalPageId));
 
-        /* there should have been more to read because the file should not be empty at this point if it was not empty at the previous block */
-        if (!moreToRead) {
-            return -1;
-        }
-
-        /* check if data is valid or if it is junk */
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == physicalPageId;
-
-        /* this means we have wrapped and our start is actually here */
-        if (validData) {
-            physicalPageIDOfSmallestData = physicalPageId;
+        /* if there is a valid wrapped block, our start is here */
+        if (moreToRead) {
+            memcpy(&logicalPageId, buffer, sizeof(id_t));
+            numRecords = EMBEDDB_GET_COUNT(buffer);
+            validData = (logicalPageId % state->numDataPages == physicalPageId) &&
+                        (numRecords > 0 && numRecords <= state->maxRecordsPerPage);
+            if (validData) {
+                physicalPageIDOfSmallestData = physicalPageId;
+            }
         }
     }
 
@@ -631,14 +646,33 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
 }
 
 void embedDBInitSplineFromFile(embedDBState *state) {
-    id_t pageNumberToRead = state->minDataPageId;
     void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
-    id_t pagesRead = 0;
     id_t numberOfPagesToRead = state->nextDataPageId - state->minDataPageId;
-    while (pagesRead < numberOfPagesToRead) {
-        readPage(state, pageNumberToRead % state->numDataPages);
-        splineAdd(state->spl, embedDBGetMinKey(state, buffer), pageNumberToRead++);
-        pagesRead++;
+    if (numberOfPagesToRead == 0) {
+        return;
+    }
+
+    /* Sample at most numSplinePoints equidistant pages for O(1)-bounded startup */
+    id_t step = 1;
+    if (state->numSplinePoints > 1 && numberOfPagesToRead > state->numSplinePoints) {
+        step = (numberOfPagesToRead - 1) / (state->numSplinePoints - 1);
+        if (step == 0) {
+            step = 1;
+        }
+    }
+
+    id_t lastAddedPage = UINT32_MAX;
+    for (id_t offset = 0; offset < numberOfPagesToRead; offset += step) {
+        id_t pageNum = state->minDataPageId + offset;
+        if (readPage(state, pageNum % state->numDataPages) == 0) {
+            splineAdd(state->spl, embedDBGetMinKey(state, buffer), pageNum);
+            lastAddedPage = pageNum;
+        }
+    }
+
+    id_t lastPage = state->nextDataPageId - 1;
+    if (lastAddedPage != lastPage && readPage(state, lastPage % state->numDataPages) == 0) {
+        splineAdd(state->spl, embedDBGetMinKey(state, buffer), lastPage);
     }
 }
 
@@ -1665,7 +1699,7 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
 #endif
 
     /* Determine which data page should be the first examined if there is a min key and that we have spline points */
-    if (state->spl->count != 0 && it->minKey != NULL && !(EMBEDDB_USING_BINARY_SEARCH(state->parameters))) {
+    if (state->spl != NULL && state->spl->count != 0 && it->minKey != NULL && !(EMBEDDB_USING_BINARY_SEARCH(state->parameters))) {
         /* Spline search */
         uint32_t location, lowbound, highbound = 0;
         splineFind(state->spl, it->minKey, state->compareKey, &location, &lowbound, &highbound);
@@ -1676,6 +1710,33 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
         it->nextDataPage = state->minDataPageId;
     }
     it->nextDataRec = 0;
+
+    /* Intra-page binary search to position directly at first record >= minKey */
+    if (it->minKey != NULL && it->nextDataPage <= state->nextDataPageId) {
+        int8_t *buf = NULL;
+        if (it->nextDataPage == state->nextDataPageId) {
+            buf = (int8_t *)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+        } else if (readPage(state, it->nextDataPage % state->numDataPages) == 0) {
+            buf = (int8_t *)state->buffer + EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+        }
+        if (buf != NULL) {
+            count_t recCount = EMBEDDB_GET_COUNT(buf);
+            if (recCount > 0) {
+                count_t lo = 0;
+                count_t hi = recCount;
+                while (lo < hi) {
+                    count_t mid = lo + (hi - lo) / 2;
+                    void *midKey = buf + state->headerSize + (size_t)mid * state->recordSize;
+                    if (state->compareKey(midKey, it->minKey) < 0) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                it->nextDataRec = lo;
+            }
+        }
+    }
 }
 
 /**
