@@ -322,6 +322,12 @@ typedef struct {
 } embedDBVarDataStream;
 
 typedef enum {
+    EMBEDDB_OK = 0,
+    EMBEDDB_ERR_ERROR = -1,
+    EMBEDDB_ERR_ORDER = 1
+} embedDBStatus;
+
+typedef enum {
     ITERATE_NO_MATCH = -1,
     ITERATE_MATCH = 1,
     ITERATE_NO_MORE_RECORDS = 0
@@ -334,13 +340,6 @@ typedef enum {
  * @return	Return 0 if success. Non-zero value if error.
  */
 int8_t embedDBInit(embedDBState *state, size_t indexMaxError);
-
-/* Constructors */
-/**
- * @brief	Initialize embedDB structure with default parameters.
- * @return	Returns an embedDB state with default values if successful, and NULL if not
- */
-embedDBState *defaultInitializedState();
 
 /**
  * @brief   Prints the initialization stats of the given embedDB state
