@@ -44,6 +44,57 @@
 #include "serial_c_iface.h"
 #endif
 
+static void *spline_alloc(const embedDBAllocator *alloc, size_t size) {
+    if (alloc != NULL && alloc->allocate != NULL) {
+        return alloc->allocate(alloc->ctx, size);
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    return malloc(size);
+#else
+    (void)size;
+    return NULL;
+#endif
+}
+
+static void spline_free(const embedDBAllocator *alloc, void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    if (alloc != NULL && alloc->deallocate != NULL) {
+        alloc->deallocate(alloc->ctx, ptr);
+        return;
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    free(ptr);
+#endif
+}
+
+int8_t splineInitWithAllocator(spline *spl, id_t size, size_t maxError, uint8_t keySize, const embedDBAllocator *allocator) {
+    if (spl == NULL || size == 0U || keySize == 0U) {
+        return -1;
+    }
+    uint8_t pointSize = (uint8_t)(sizeof(uint32_t) + keySize);
+    memset(spl, 0, sizeof(*spl));
+    spl->eraseSize = 1;
+    spl->size = size;
+    spl->maxError = maxError;
+    spl->keySize = keySize;
+    spl->allocator = allocator;
+
+    spl->points = spline_alloc(allocator, (size_t)pointSize * size);
+    spl->lastKey = spline_alloc(allocator, keySize);
+    spl->lower = spline_alloc(allocator, pointSize);
+    spl->upper = spline_alloc(allocator, pointSize);
+    spl->firstSplinePoint = spline_alloc(allocator, pointSize);
+
+    if (spl->points == NULL || spl->lastKey == NULL || spl->lower == NULL ||
+        spl->upper == NULL || spl->firstSplinePoint == NULL) {
+        splineClose(spl);
+        return -1;
+    }
+    return 0;
+}
+
 /**
  * @brief    Initialize a spline structure with given maximum size and error.
  * @param    spl        Spline structure
@@ -52,20 +103,7 @@
  * @param    keySize    Size of key in bytes
  */
 void splineInit(spline *spl, id_t size, size_t maxError, uint8_t keySize) {
-    uint8_t pointSize = sizeof(uint32_t) + keySize;
-    spl->count = 0;
-    spl->pointsStartIndex = 0;
-    spl->eraseSize = 1;
-    spl->size = size;
-    spl->maxError = maxError;
-    spl->points = (void *)malloc(pointSize * size);
-    spl->tempLastPoint = 0;
-    spl->keySize = keySize;
-    spl->lastKey = malloc(keySize);
-    spl->lower = malloc(pointSize);
-    spl->upper = malloc(pointSize);
-    spl->firstSplinePoint = malloc(pointSize);
-    spl->numAddCalls = 0;
+    (void)splineInitWithAllocator(spl, size, maxError, keySize, NULL);
 }
 
 /**
@@ -388,11 +426,19 @@ void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t 
  * @param    spl        Spline structure
  */
 void splineClose(spline *spl) {
-    free(spl->points);
-    free(spl->lastKey);
-    free(spl->lower);
-    free(spl->upper);
-    free(spl->firstSplinePoint);
+    if (spl == NULL) {
+        return;
+    }
+    spline_free(spl->allocator, spl->points);
+    spline_free(spl->allocator, spl->lastKey);
+    spline_free(spl->allocator, spl->lower);
+    spline_free(spl->allocator, spl->upper);
+    spline_free(spl->allocator, spl->firstSplinePoint);
+    spl->points = NULL;
+    spl->lastKey = NULL;
+    spl->lower = NULL;
+    spl->upper = NULL;
+    spl->firstSplinePoint = NULL;
 }
 
 /**

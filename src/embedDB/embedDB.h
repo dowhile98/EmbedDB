@@ -300,6 +300,7 @@ typedef struct {
     struct activeRule **rules;                                            /* Array of active rules */
     uint32_t numRules;                                                    /* Number of active rules */
     void (*onInsert)(void *state, void *key, void *data);                 /* Optional post-insert hook */
+    const embedDBAllocator *allocator;                                    /* Optional custom allocator (NULL = stdlib malloc/free) */
 } embedDBState;
 
 typedef struct {
@@ -310,6 +311,7 @@ typedef struct {
     void *minData;
     void *maxData;
     void *queryBitmap;
+    const embedDBAllocator *allocator;
 } embedDBIterator;
 
 typedef struct {

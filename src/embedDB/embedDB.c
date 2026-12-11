@@ -53,6 +53,39 @@
 #endif
 
 /* Helper Functions */
+static void *embeddb_alloc(const embedDBAllocator *alloc, size_t size) {
+    if (alloc != NULL && alloc->allocate != NULL) {
+        return alloc->allocate(alloc->ctx, size);
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    return malloc(size);
+#else
+    (void)size;
+    return NULL;
+#endif
+}
+
+static void embeddb_free(const embedDBAllocator *alloc, void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    if (alloc != NULL && alloc->deallocate != NULL) {
+        alloc->deallocate(alloc->ctx, ptr);
+        return;
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    free(ptr);
+#endif
+}
+
+static void embeddb_cleanup_spline(embedDBState *state) {
+    if (state != NULL && state->spl != NULL) {
+        splineClose(state->spl);
+        embeddb_free(state->allocator, state->spl);
+        state->spl = NULL;
+    }
+}
+
 int8_t embedDBInitData(embedDBState *state);
 int8_t embedDBInitDataFromFile(embedDBState *state);
 int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state);
@@ -222,15 +255,18 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #endif
             return -1;
         }
-        state->spl = malloc(sizeof(spline));
-        splineInit(state->spl, state->numSplinePoints, indexMaxError, state->keySize);
+        state->spl = (spline *)embeddb_alloc(state->allocator, sizeof(spline));
+        if (state->spl == NULL ||
+            splineInitWithAllocator(state->spl, state->numSplinePoints, indexMaxError, state->keySize, state->allocator) != 0) {
+            embeddb_cleanup_spline(state);
+            return -1;
+        }
     }
 
     /* Allocate file for data*/
-    int8_t dataInitResult = 0;
-    dataInitResult = embedDBInitData(state);
-
+    int8_t dataInitResult = embedDBInitData(state);
     if (dataInitResult != 0) {
+        embeddb_cleanup_spline(state);
         return dataInitResult;
     }
 
@@ -241,6 +277,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #ifdef PRINT_ERRORS
             printf("ERROR: embedDB using index requires at least 4 page buffers.\n");
 #endif
+            embeddb_cleanup_spline(state);
             return -1;
         } else {
             indexInitResult = embedDBInitIndex(state);
@@ -251,6 +288,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
     }
 
     if (indexInitResult != 0) {
+        embeddb_cleanup_spline(state);
         return indexInitResult;
     }
 
@@ -261,9 +299,13 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #ifdef PRINT_ERRORS
             printf("ERROR: embedDB using variable records requires at least 4 page buffers if there is no index and 6 if there is.\n");
 #endif
+            embeddb_cleanup_spline(state);
             return -1;
         } else {
             varDataInitResult = embedDBInitVarData(state);
+        }
+        if (varDataInitResult != 0) {
+            embeddb_cleanup_spline(state);
         }
         return varDataInitResult;
     } else {
@@ -1602,11 +1644,15 @@ int8_t embedDBGetVar(embedDBState *state, void *key, void *data, embedDBVarDataS
 void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
     /* Build query bitmap (if used) */
     it->queryBitmap = NULL;
+    it->allocator = state->allocator;
     if (EMBEDDB_USING_BMAP(state->parameters)) {
         /* Verify that bitmap index is useful (must have set either min or max data value) */
         if (it->minData != NULL || it->maxData != NULL) {
-            it->queryBitmap = calloc(1, state->bitmapSize);
-            state->buildBitmapFromRange(it->minData, it->maxData, it->queryBitmap);
+            it->queryBitmap = embeddb_alloc(state->allocator, (size_t)state->bitmapSize);
+            if (it->queryBitmap != NULL) {
+                memset(it->queryBitmap, 0, (size_t)state->bitmapSize);
+                state->buildBitmapFromRange(it->minData, it->maxData, it->queryBitmap);
+            }
         }
     }
 
@@ -1637,8 +1683,9 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
  * @param	it		embedDB iterator structure
  */
 void embedDBCloseIterator(embedDBIterator *it) {
-    if (it->queryBitmap != NULL) {
-        free(it->queryBitmap);
+    if (it != NULL && it->queryBitmap != NULL) {
+        embeddb_free(it->allocator, it->queryBitmap);
+        it->queryBitmap = NULL;
     }
 }
 
@@ -1912,7 +1959,7 @@ int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataS
     }
 
     // Create varDataStream
-    embedDBVarDataStream *varDataStream = malloc(sizeof(embedDBVarDataStream));
+    embedDBVarDataStream *varDataStream = (embedDBVarDataStream *)embeddb_alloc(state->allocator, sizeof(embedDBVarDataStream));
     if (varDataStream == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to alloc memory for embedDBVarDataStream\n");
@@ -2362,8 +2409,6 @@ void embedDBClose(embedDBState *state) {
         state->fileInterface->close(state->varFile);
     }
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
-        splineClose(state->spl);
-        free(state->spl);
-        state->spl = NULL;
+        embeddb_cleanup_spline(state);
     }
 }

@@ -39,11 +39,21 @@
 extern "C" {
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
 /* Define type for keys and location ids. */
 typedef uint32_t id_t;
+
+/**
+ * @brief Optional injectable memory allocator interface for EmbedDB/Spline.
+ */
+typedef struct {
+    void *(*allocate)(void *ctx, size_t size);
+    void (*deallocate)(void *ctx, void *ptr);
+    void *ctx;
+} embedDBAllocator;
 
 typedef struct spline_s spline;
 
@@ -60,9 +70,16 @@ struct spline_s {
     uint32_t eraseSize;      /* Size of points to erase if none can be cleaned */
     uint32_t maxError;       /* Maximum error */
     uint32_t numAddCalls;    /* Number of times the add method has been called */
-    uint32_t tempLastPoint;  /* Last spline point is temporary if value is not 0 */
-    uint8_t keySize;         /* Size of key in bytes */
+    uint32_t tempLastPoint;            /* Last spline point is temporary if value is not 0 */
+    uint8_t keySize;                   /* Size of key in bytes */
+    const embedDBAllocator *allocator; /* Optional custom allocator (NULL = stdlib malloc/free) */
 };
+
+/**
+ * @brief    Initialize a spline structure with an injectable allocator.
+ * @return   0 on success, -1 on allocation failure (all partial allocations freed).
+ */
+int8_t splineInitWithAllocator(spline *spl, id_t size, size_t maxError, uint8_t keySize, const embedDBAllocator *allocator);
 
 /**
  * @brief    Initialize a spline structure with given maximum size and error.
