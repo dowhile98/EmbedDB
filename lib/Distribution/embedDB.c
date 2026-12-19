@@ -1207,9 +1207,10 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState* state) {
     }
 
     id_t firstValidPhys = physicalPageId;
+    id_t firstLogical = 0;
     if (hasPermanentData) {
         /* O(log N) binary search over [firstValidPhys + 1, numDataPages - 1] for highest contiguous logicalPageId */
-        id_t firstLogical = maxLogicalPageId;
+        firstLogical = maxLogicalPageId;
         id_t maxPhysicalPageId = firstValidPhys;
         if (firstValidPhys + 1 < state->numDataPages) {
             id_t lo = firstValidPhys + 1;
@@ -1338,18 +1339,36 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState* state) {
         return 0;
     }
 
-    /* Now check if we have wrapped after the record level consistency. */
+    /* Now check if we have wrapped after the record level consistency (O(log B) scan past pruned blocks). */
     id_t physicalPageIDOfSmallestData = firstValidPhys;
 
-    physicalPageId = (state->rlcPhysicalStartingPage + 2 * blockSize) % state->numDataPages;
-    int8_t readSuccess = readPage(state, physicalPageId);
-    if (readSuccess == 0) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == physicalPageId;
-
-        /* this means we have wrapped and our start is actually here */
-        if (validData) {
-            physicalPageIDOfSmallestData = physicalPageId;
+    if (firstLogical >= state->numDataPages) {
+        id_t startPhys = (state->rlcPhysicalStartingPage + 2 * blockSize) % state->numDataPages;
+        id_t candBlocks = ((firstValidPhys + state->numDataPages - startPhys) % state->numDataPages) / blockSize;
+        if (candBlocks > 0) {
+            id_t lo = 0;
+            id_t hi = candBlocks - 1;
+            while (lo <= hi) {
+                id_t mid = lo + (hi - lo) / 2;
+                id_t candPhys = (startPhys + mid * blockSize) % state->numDataPages;
+                int8_t readSuccess = readPage(state, candPhys);
+                if (readSuccess == 0) {
+                    memcpy(&logicalPageId, buffer, sizeof(id_t));
+                    numRecords = EMBEDDB_GET_COUNT(buffer);
+                    validData = (logicalPageId % state->numDataPages == candPhys) &&
+                                (numRecords > 0 && numRecords <= state->maxRecordsPerPage) &&
+                                (logicalPageId < firstLogical);
+                    if (validData) {
+                        physicalPageIDOfSmallestData = candPhys;
+                        if (mid == 0) {
+                            break;
+                        }
+                        hi = mid - 1;
+                        continue;
+                    }
+                }
+                lo = mid + 1;
+            }
         }
     }
 

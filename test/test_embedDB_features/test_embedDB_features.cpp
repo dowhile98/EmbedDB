@@ -788,6 +788,84 @@ void test_b4_copy_filtered_selective_group_compaction(void) {
     memStoreFree(&dstStore);
 }
 
+void test_b4_rlc_wrap_prune_and_recovery(void) {
+    MemStore store;
+    memStoreInit(&store, 32, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t buf[2 * 512];
+
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, buf, sizeof(buf), 32, 512, 60,
+                    EMBEDDB_RESET_DATA | EMBEDDB_RECORD_LEVEL_CONSISTENCY | EMBEDDB_USE_CRC, NULL);
+    state.eraseSizeInPages = 4;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+
+    /*
+     * 32 data pages, eraseSizeInPages = 4 (8 blocks: B0..B7).
+     * With pageSize=512, headerSize=10 (CRC), recordSize=64 => maxRecordsPerPage = 7.
+     * Insert 36 full pages + 3 uncommitted RLC records so storage wraps around:
+     *   B0 [0..3]  : permanent logical 32..35
+     *   B1 [4..7]  : erased (active permanent block for logical 36..39)
+     *   B2..B3 [8..15] : RLC blocks holding logical 36 (3 records)
+     *   B4..B7 [16..31]: permanent logical 16..31
+     */
+    const uint32_t recsPerPage = state.maxRecordsPerPage;
+    const uint32_t totalToInsert = 36U * recsPerPage + 3U;
+    uint8_t payload[60];
+    for (uint32_t k = 0; k < totalToInsert; k++) {
+        memset(payload, (int)((k + 7U) & 0xFFU), sizeof(payload));
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+
+    TEST_ASSERT_EQUAL_UINT32(16U, state.minDataPageId);
+    TEST_ASSERT_EQUAL_UINT32(36U, state.nextDataPageId);
+
+    /* Prune 2 blocks right after RLC zone (B4: 16..19 and B5: 20..23) => minDataPageId becomes 24 */
+    uint32_t cutoff = 24U * recsPerPage;
+    uint32_t prunedPages = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPruneBeforeKey(&state, &cutoff, &prunedPages));
+    TEST_ASSERT_EQUAL_UINT32(8U, prunedPages);
+    TEST_ASSERT_EQUAL_UINT32(24U, state.minDataPageId);
+
+    uint64_t expectedRecsBeforeClose = embedDBGetRecordCount(&state);
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)(36U - 24U) * recsPerPage + 3U, expectedRecsBeforeClose);
+
+    embedDBClose(&state);
+
+    /* Reboot / reopen from storage with RLC + CRC (no RESET_DATA) */
+    embedDBState recState;
+    initSimpleState(&recState, &store, &iface, buf, sizeof(buf), 32, 512, 60,
+                    EMBEDDB_RECORD_LEVEL_CONSISTENCY | EMBEDDB_USE_CRC, NULL);
+    recState.eraseSizeInPages = 4;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&recState, 1));
+
+    /* Recovery MUST find B6 (logical 24) past the pruned B4..B5 gap, NOT drop pages 24..31 */
+    TEST_ASSERT_EQUAL_UINT32(24U, recState.minDataPageId);
+    TEST_ASSERT_EQUAL_UINT32(36U, recState.nextDataPageId);
+    TEST_ASSERT_EQUAL_UINT32(12U, recState.numAvailDataPages);
+    TEST_ASSERT_EQUAL_UINT64(expectedRecsBeforeClose, embedDBGetRecordCount(&recState));
+
+    uint64_t summaryCnt = 0;
+    uint32_t firstK = 0, lastK = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGetRangeSummary(&recState, NULL, NULL, &summaryCnt, &firstK, &lastK));
+    TEST_ASSERT_EQUAL_UINT64(expectedRecsBeforeClose, summaryCnt);
+    TEST_ASSERT_EQUAL_UINT32(24U * recsPerPage, firstK);
+    TEST_ASSERT_EQUAL_UINT32(totalToInsert - 1U, lastK);
+
+    /* Spot-check oldest surviving permanent record (page 24) and newest recovered RLC record */
+    uint8_t out[60];
+    uint32_t queryKey = 24U * recsPerPage;
+    TEST_ASSERT_EQUAL_INT8(0, embedDBGet(&recState, &queryKey, out));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)((queryKey + 7U) & 0xFFU), out[0]);
+
+    queryKey = totalToInsert - 1U;
+    TEST_ASSERT_EQUAL_INT8(0, embedDBGet(&recState, &queryKey, out));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)((queryKey + 7U) & 0xFFU), out[0]);
+
+    embedDBClose(&recState);
+    memStoreFree(&store);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_e09_metadata_counts_range_stats_and_reset_no_realloc);
@@ -801,5 +879,6 @@ int main(void) {
     RUN_TEST(test_b4_range_summary_logarithmic_and_exact_with_partial_flushes);
     RUN_TEST(test_b4_iterator_skip_forward_and_reverse_o1_page_jump);
     RUN_TEST(test_b4_copy_filtered_selective_group_compaction);
+    RUN_TEST(test_b4_rlc_wrap_prune_and_recovery);
     return UNITY_END();
 }
