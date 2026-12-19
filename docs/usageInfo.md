@@ -709,9 +709,24 @@ while (embedDBPrev(state, &pageIt, &keyOut, dataOut) == 1) {
 }
 embedDBCloseIterator(&pageIt);
 
+/* Check iterator error after loop finishes (distinguishes clean EOF from I/O or CRC error) */
+if (embedDBGetIteratorError(&pageIt) != EMBEDDB_OK) {
+    /* Handle EMBEDDB_ERR_CORRUPT / EMBEDDB_ERR_IO / EMBEDDB_ERR_BUSY */
+}
+
 /* Selective compaction / filtered copy (e.g. delete records matching a group) */
 uint64_t kept = 0, dropped = 0;
 embedDBCopyFiltered(srcState, dstState, myFilterPredicate, userCtx, &kept, &dropped);
+
+/* Optional RTOS-agnostic thread safety (call after embedDBInit; NULL disables locking) */
+embedDBLockInterface myLock = { myMutexLock, myMutexUnlock, myMutexCtx };
+embedDBSetLock(state, &myLock);
+
+/* Audit on-disk & write-buffer integrity (CRC-32, logical continuity, strict key order) */
+embedDBVerifyReport report;
+if (embedDBVerify(state, &report) != EMBEDDB_OK) {
+    /* Inspect report.corruptPages, report.orderViolations, report.firstBadPage */
+}
 
 /* Truncate and reset an active instance in-place without freeing/reallocating memory */
 embedDBReset(state);

@@ -77,4 +77,5 @@ if(EMBEDDB_BUILD_TESTS)
 
     embeddb_add_core_test(test_embedDB_hardening ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedDB_hardening/test_embedDB_hardening.cpp)
     embeddb_add_core_test(test_embedDB_features ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedDB_features/test_embedDB_features.cpp)
+    embeddb_add_core_test(test_embedDB_production ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedDB_production/test_embedDB_production.cpp)
 endif()

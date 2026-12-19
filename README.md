@@ -83,7 +83,7 @@ This fork includes a portable [CMakeLists.txt](CMakeLists.txt) suitable for RTOS
 | `EMBEDDB_NO_STDLIB_MALLOC` | `OFF` | Disables all `stdlib` `malloc`/`free` calls; requires injecting `embedDBAllocator`. |
 | `EMBEDDB_NO_STDIO` | `OFF` | Removes `<stdio.h>` / `printf` calls for minimal Flash footprint on MCUs. |
 | `EMBEDDB_PRINT_ERRORS` | `OFF` | Enables `printf` error diagnostics (ignored when `EMBEDDB_NO_STDIO=ON`). |
-| `EMBEDDB_BUILD_TESTS` | `OFF` | Builds core CTest unit suites (`test_embedDB_hardening`, `test_embedDB_features`). |
+| `EMBEDDB_BUILD_TESTS` | `OFF` | Builds core CTest unit suites (`test_embedDB_hardening`, `test_embedDB_features`, `test_embedDB_production`). |
 
 ```bash
 cmake -S . -B build_ctest \
@@ -100,8 +100,9 @@ ctest --test-dir build_ctest --output-on-failure
 - **Reverse iteration & O(1) pagination (`DESC` / `OFFSET`):** `embedDBInitReverseIterator()`, `embedDBPrev()`, `embedDBGetRangeSummary()` (O(log N) `COUNT/MIN/MAX` over `[minKey, maxKey]`), and `embedDBIteratorSkip()` (O(1) multi-page jump for `OFFSET`).
 - **Native retention pruning & filtered compaction:** `embedDBPruneBeforeKey()` erases full blocks older than a cutoff key, and `embedDBCopyFiltered()` copies records matching a predicate into a compacted destination instance.
 - **In-place lifecycle & O(1) metadata:** `embedDBReset()` (zero reallocations), `embedDBGetRecordCount()`, `embedDBGetLastKey()`, `embedDBGetKeyRange()`, `embedDBGetStats()`, and `embedDBMakeMonotonicKey()`.
-- **Optional per-page CRC-32 integrity:** `EMBEDDB_USE_CRC` detects torn writes and bit-flips (`EMBEDDB_ERR_CORRUPT`), integrating cleanly with Record-Level Consistency (RLC) recovery.
-- **O(log N) recovery & exact 128-bit spline math:** Fast startup for both normal and RLC modes, iterative spline binary search (O(1) stack), and overflow-free 64-bit timestamp keys.
+- **Optional per-page CRC-32 integrity & online verification:** `EMBEDDB_USE_CRC` detects torn writes and bit-flips (`EMBEDDB_ERR_CORRUPT`), integrating cleanly with atomic Record-Level Consistency (RLC) rollback/recovery, explicit iterator error tracking (`embedDBGetIteratorError()`), and full on-disk integrity auditing via `embedDBVerify()`.
+- **Optional RTOS-agnostic concurrency:** `embedDBSetLock()` attaches a user-provided `embedDBLockInterface` (deadlock-free even with non-recursive mutexes, returning `EMBEDDB_ERR_BUSY` on lock contention; zero overhead when detached).
+- **O(log N) recovery, iterator seek & exact 128-bit spline math:** Fast startup for both normal and RLC modes (including wrap-around + prune), O(log N) `minKey` forward/reverse seeks, iterative spline binary search (O(1) stack), and overflow-free 64-bit timestamp keys.
 
 ## Documentation
 

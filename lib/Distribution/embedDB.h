@@ -461,6 +461,26 @@ typedef struct {
 
 struct activeRule;
 
+/**
+ * @brief   Optional RTOS-agnostic synchronization interface for thread-safe EmbedDB access.
+ */
+typedef struct {
+    /**
+     * @brief   Acquire exclusive access lock.
+     * @param   ctx Opaque user context (e.g., OSAL mutex handle)
+     * @return  0 on success, non-zero on failure or timeout (propagated as EMBEDDB_ERR_BUSY).
+     */
+    int8_t (*lock)(void* ctx);
+
+    /**
+     * @brief   Release exclusive access lock.
+     * @param   ctx Opaque user context
+     */
+    void (*unlock)(void* ctx);
+
+    void* ctx;
+} embedDBLockInterface;
+
 typedef struct {
     void* dataFile;                                                       /* File for storing data records. */
     void* indexFile;                                                      /* File for storing index records. */
@@ -523,7 +543,18 @@ typedef struct {
     uint8_t lastKey[8];                                                   /* Cached key of most recently inserted record */
     uint8_t hasLastKey;                                                   /* Non-zero if lastKey is valid */
     uint8_t hasPartialFlushes;                                            /* Non-zero if embedDBFlush() wrote a partial page */
+    uint8_t isOpen;                                                       /* Non-zero while files are open (guards idempotent close) */
+    const embedDBLockInterface* lockInterface;                            /* Optional synchronization lock (set via embedDBSetLock) */
 } embedDBState;
+
+typedef struct {
+    id_t pagesChecked;
+    uint64_t recordsChecked;
+    id_t corruptPages;
+    uint32_t orderViolations;
+    id_t firstBadPage;
+    int8_t status;
+} embedDBVerifyReport;
 
 typedef struct {
     id_t numReads;
@@ -547,6 +578,7 @@ typedef struct {
     void* queryBitmap;
     const embedDBAllocator* allocator;
     uint8_t reverseDone; /* Non-zero once reverse iteration has reached its end */
+    int8_t lastError;    /* EMBEDDB_OK on clean EOF, or EMBEDDB_ERR_IO / EMBEDDB_ERR_CORRUPT / EMBEDDB_ERR_BUSY */
 } embedDBIterator;
 
 typedef struct {
@@ -565,6 +597,7 @@ typedef enum {
     EMBEDDB_ERR_OOM = -5,
     EMBEDDB_ERR_NOT_FOUND = -6,
     EMBEDDB_ERR_CORRUPT = -7,
+    EMBEDDB_ERR_BUSY = -8,
     EMBEDDB_ERR_ORDER = 1
 } embedDBStatus;
 
@@ -573,6 +606,45 @@ typedef enum {
     ITERATE_MATCH = 1,
     ITERATE_NO_MORE_RECORDS = 0
 } IterateStatus;
+
+/**
+ * @brief	Zero-initialize an embedDBState struct to safe defaults before setting parameters.
+ * @param	state	embedDB state structure to clear
+ */
+void embedDBStateInitDefaults(embedDBState* state);
+
+/**
+ * @brief	Attach or detach an optional RTOS-agnostic lock interface after embedDBInit().
+ * @param	state	Initialized embedDB state structure
+ * @param	lock	Lock interface (NULL disables internal locking)
+ * @return	EMBEDDB_OK on success, EMBEDDB_ERR_NULL / EMBEDDB_ERR_INVALID_ARG on invalid input.
+ */
+int8_t embedDBSetLock(embedDBState* state, const embedDBLockInterface* lock);
+
+/**
+ * @brief	Return the last error recorded by a forward or reverse iterator.
+ *
+ * Allows callers to distinguish clean end-of-range (EMBEDDB_OK) from I/O errors
+ * (EMBEDDB_ERR_IO), CRC corruption (EMBEDDB_ERR_CORRUPT), or lock contention (EMBEDDB_ERR_BUSY)
+ * after embedDBNext() / embedDBPrev() returns 0.
+ *
+ * @param	it	Iterator structure
+ * @return	embedDBStatus error code (EMBEDDB_OK if no error occurred).
+ */
+int8_t embedDBGetIteratorError(const embedDBIterator* it);
+
+/**
+ * @brief	Audit on-disk and in-memory integrity of an EmbedDB instance (zero malloc, zero stdio).
+ *
+ * Scans all committed data pages and the write buffer, verifying CRC-32 checksums (when
+ * EMBEDDB_USE_CRC is enabled), logical page ID continuity, record count bounds, and strict
+ * ascending key monotonicity intra-page and inter-page.
+ *
+ * @param	state		Initialized embedDB state structure
+ * @param	outReport	Optional output report receiving detailed verification counters
+ * @return	EMBEDDB_OK if clean, EMBEDDB_ERR_CORRUPT / EMBEDDB_ERR_IO / EMBEDDB_ERR_BUSY on failure.
+ */
+int8_t embedDBVerify(embedDBState* state, embedDBVerifyReport* outReport);
 
 /**
  * @brief	Initialize embedDB structure.
