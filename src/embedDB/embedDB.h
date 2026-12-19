@@ -51,6 +51,9 @@ extern "C" {
 /* Define type for page ids (physical and logical). */
 typedef uint32_t id_t;
 
+/* Sentinel for invalid / uncached page ids. */
+#define EMBEDDB_INVALID_PAGE_ID ((id_t)UINT32_MAX)
+
 /* Define type for page record count. */
 typedef uint16_t count_t;
 
@@ -63,21 +66,26 @@ typedef uint16_t count_t;
 #define EMBEDDB_RECORD_LEVEL_CONSISTENCY 64
 #define EMBEDDB_USE_BINARY_SEARCH 128
 #define EMBEDDB_DISABLE_SPLINE_CLEAN 256
+#define EMBEDDB_USE_CRC 512
 
-#define EMBEDDB_USING_INDEX(x) ((x & EMBEDDB_USE_INDEX) > 0 ? 1 : 0)
-#define EMBEDDB_USING_MAX_MIN(x) ((x & EMBEDDB_USE_MAX_MIN) > 0 ? 1 : 0)
-#define EMBEDDB_USING_SUM(x) ((x & EMBEDDB_USE_SUM) > 0 ? 1 : 0)
-#define EMBEDDB_USING_BMAP(x) ((x & EMBEDDB_USE_BMAP) > 0 ? 1 : 0)
-#define EMBEDDB_USING_VDATA(x) ((x & EMBEDDB_USE_VDATA) > 0 ? 1 : 0)
-#define EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(x) ((x & EMBEDDB_RECORD_LEVEL_CONSISTENCY) > 0 ? 1 : 0)
-#define EMBEDDB_USING_BINARY_SEARCH(x) ((x & EMBEDDB_USE_BINARY_SEARCH) > 0 ? 1 : 0)
-#define EMBEDDB_DISABLED_SPLINE_CLEAN(x) ((x & EMBEDDB_DISABLE_SPLINE_CLEAN) > 0 ? 1 : 0)
-#define EMBEDDB_RESETING_DATA(x) ((x & EMBEDDB_RESET_DATA) > 0 ? 1 : 0)
+#define EMBEDDB_USING_INDEX(x) (((x) & EMBEDDB_USE_INDEX) > 0 ? 1 : 0)
+#define EMBEDDB_USING_MAX_MIN(x) (((x) & EMBEDDB_USE_MAX_MIN) > 0 ? 1 : 0)
+#define EMBEDDB_USING_SUM(x) (((x) & EMBEDDB_USE_SUM) > 0 ? 1 : 0)
+#define EMBEDDB_USING_BMAP(x) (((x) & EMBEDDB_USE_BMAP) > 0 ? 1 : 0)
+#define EMBEDDB_USING_VDATA(x) (((x) & EMBEDDB_USE_VDATA) > 0 ? 1 : 0)
+#define EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(x) (((x) & EMBEDDB_RECORD_LEVEL_CONSISTENCY) > 0 ? 1 : 0)
+#define EMBEDDB_USING_BINARY_SEARCH(x) (((x) & EMBEDDB_USE_BINARY_SEARCH) > 0 ? 1 : 0)
+#define EMBEDDB_DISABLED_SPLINE_CLEAN(x) (((x) & EMBEDDB_DISABLE_SPLINE_CLEAN) > 0 ? 1 : 0)
+#define EMBEDDB_RESETING_DATA(x) (((x) & EMBEDDB_RESET_DATA) > 0 ? 1 : 0)
+#define EMBEDDB_USING_CRC(x) (((x) & EMBEDDB_USE_CRC) > 0 ? 1 : 0)
 
-/* Offsets with header */
+/* Offsets within page header */
 #define EMBEDDB_COUNT_OFFSET 4
+#define EMBEDDB_CRC_OFFSET 6
+#define EMBEDDB_CRC_SIZE 4
 #define EMBEDDB_BITMAP_OFFSET 6
-#define EMBEDDB_MIN_OFFSET_STATE(y) (EMBEDDB_BITMAP_OFFSET + (EMBEDDB_USING_INDEX((y)->parameters) ? (y)->bitmapSize : 0))
+#define EMBEDDB_BITMAP_OFFSET_STATE(y) (6U + (EMBEDDB_USING_CRC((y)->parameters) ? EMBEDDB_CRC_SIZE : 0U))
+#define EMBEDDB_MIN_OFFSET_STATE(y) (EMBEDDB_BITMAP_OFFSET_STATE(y) + (EMBEDDB_USING_INDEX((y)->parameters) ? (y)->bitmapSize : 0U))
 #define EMBEDDB_MIN_OFFSET 14
 #define EMBEDDB_IDX_HEADER_SIZE 16
 
@@ -86,10 +94,11 @@ typedef uint16_t count_t;
 #define EMBEDDB_MAX(a, b) ((a) > (b) ? (a) : (b))
 #define EMBEDDB_MIN(a, b) ((a) < (b) ? (a) : (b))
 
-#define EMBEDDB_GET_COUNT(x) *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET))
-#define EMBEDDB_INC_COUNT(x) *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET)) = *((count_t *)((int8_t *)x + EMBEDDB_COUNT_OFFSET)) + 1
+#define EMBEDDB_GET_COUNT(x) (*((count_t *)((int8_t *)(x) + EMBEDDB_COUNT_OFFSET)))
+#define EMBEDDB_INC_COUNT(x) (*((count_t *)((int8_t *)(x) + EMBEDDB_COUNT_OFFSET)) = (count_t)(*((count_t *)((int8_t *)(x) + EMBEDDB_COUNT_OFFSET)) + 1U))
 
-#define EMBEDDB_GET_BITMAP(x) ((void *)((int8_t *)x + EMBEDDB_BITMAP_OFFSET))
+#define EMBEDDB_GET_BITMAP(x) ((void *)((int8_t *)(x) + EMBEDDB_BITMAP_OFFSET))
+#define EMBEDDB_GET_BITMAP_STATE(x, y) ((void *)((int8_t *)(x) + EMBEDDB_BITMAP_OFFSET_STATE(y)))
 
 #define EMBEDDB_GET_MIN_KEY(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y)))
 #define EMBEDDB_GET_MAX_KEY(x, y) ((void *)((int8_t *)(x) + EMBEDDB_MIN_OFFSET_STATE(y) + (y)->keySize))
@@ -273,12 +282,12 @@ typedef struct {
     int8_t bufferSizeInBlocks;                                            /* Size of buffer in blocks */
     count_t pageSize;                                                     /* Size of physical page on device */
     int16_t parameters;                                                   /* Parameter flags for indexing and bitmaps */
-    int8_t keySize;                                                       /* Size of key in bytes (fixed-size records) */
-    int8_t dataSize;                                                      /* Size of data in bytes (fixed-size records). Do not include space for variable size records if you are using them. */
-    int8_t recordSize;                                                    /* Size of record in bytes (fixed-size records) */
-    int8_t headerSize;                                                    /* Size of header in bytes (calculated during init()) */
-    int8_t variableDataHeaderSize;                                        /* Size of page header in variable data files (calculated during init()) */
-    int8_t bitmapSize;                                                    /* Size of bitmap in bytes */
+    uint8_t keySize;                                                      /* Size of key in bytes (1..8, fixed-size records) */
+    uint16_t dataSize;                                                    /* Size of data in bytes (fixed-size records). Do not include space for variable size records if you are using them. */
+    uint16_t recordSize;                                                  /* Size of record in bytes (fixed-size records) */
+    uint16_t headerSize;                                                  /* Size of header in bytes (calculated during init()) */
+    uint16_t variableDataHeaderSize;                                      /* Size of page header in variable data files (calculated during init()) */
+    uint16_t bitmapSize;                                                  /* Size of bitmap in bytes */
     count_t maxRecordsPerPage;                                            /* Maximum records per page */
     count_t maxIdxRecordsPerPage;                                         /* Maximum index records per page */
     int8_t (*compareKey)(void *a, void *b);                               /* Function that compares two arbitrary keys passed as parameters */
@@ -302,17 +311,34 @@ typedef struct {
     uint32_t numRules;                                                    /* Number of active rules */
     void (*onInsert)(void *state, void *key, void *data);                 /* Optional post-insert hook */
     const embedDBAllocator *allocator;                                    /* Optional custom allocator (NULL = stdlib malloc/free) */
+    uint64_t totalRecords;                                                /* Tracked record count across disk + write buffer */
+    uint8_t lastKey[8];                                                   /* Cached key of most recently inserted record */
+    uint8_t hasLastKey;                                                   /* Non-zero if lastKey is valid */
+    uint8_t hasPartialFlushes;                                            /* Non-zero if embedDBFlush() wrote a partial page */
 } embedDBState;
 
 typedef struct {
+    id_t numReads;
+    id_t bufferHits;
+    id_t numWrites;
+    id_t numIdxReads;
+    id_t numIdxWrites;
+    id_t numDataPagesUsed;
+    id_t numDataPagesTotal;
+    uint64_t totalRecords;
+    int32_t maxError;
+} embedDBStats;
+
+typedef struct {
     uint32_t nextDataPage; /* Next data page that the iterator should read */
-    uint16_t nextDataRec;  /* Next record on the data page tat the iterator should read */
+    uint16_t nextDataRec;  /* Next record on the data page that the iterator should read */
     void *minKey;
     void *maxKey;
     void *minData;
     void *maxData;
     void *queryBitmap;
     const embedDBAllocator *allocator;
+    uint8_t reverseDone;   /* Non-zero once reverse iteration has reached its end */
 } embedDBIterator;
 
 typedef struct {
@@ -325,6 +351,12 @@ typedef struct {
 typedef enum {
     EMBEDDB_OK = 0,
     EMBEDDB_ERR_ERROR = -1,
+    EMBEDDB_ERR_NULL = -2,
+    EMBEDDB_ERR_INVALID_ARG = -3,
+    EMBEDDB_ERR_IO = -4,
+    EMBEDDB_ERR_OOM = -5,
+    EMBEDDB_ERR_NOT_FOUND = -6,
+    EMBEDDB_ERR_CORRUPT = -7,
     EMBEDDB_ERR_ORDER = 1
 } embedDBStatus;
 
@@ -400,13 +432,20 @@ int8_t embedDBGetVar(embedDBState *state, void *key, void *data, embedDBVarDataS
 void embedDBInitIterator(embedDBState *state, embedDBIterator *it);
 
 /**
+ * @brief	Initialize reverse (descending key order) iterator on embedDB structure.
+ * @param	state	embedDB algorithm state structure
+ * @param	it		embedDB iterator state structure
+ */
+void embedDBInitReverseIterator(embedDBState *state, embedDBIterator *it);
+
+/**
  * @brief	Close iterator after use.
  * @param	it		embedDB iterator structure
  */
 void embedDBCloseIterator(embedDBIterator *it);
 
 /**
- * @brief	Return next key, data pair for iterator.
+ * @brief	Return next key, data pair for forward iterator.
  * @param	state	embedDB algorithm state structure
  * @param	it		embedDB iterator state structure
  * @param	key		Return variable for key (Pre-allocated)
@@ -414,6 +453,58 @@ void embedDBCloseIterator(embedDBIterator *it);
  * @return	1 if successful, 0 if no more records
  */
 int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *data);
+
+/**
+ * @brief	Return previous key, data pair for reverse iterator (descending key order).
+ * @param	state	embedDB algorithm state structure
+ * @param	it		embedDB iterator state structure
+ * @param	key		Return variable for key (Pre-allocated)
+ * @param	data	Return variable for data (Pre-allocated)
+ * @return	1 if successful, 0 if no more records
+ */
+int8_t embedDBPrev(embedDBState *state, embedDBIterator *it, void *key, void *data);
+
+/**
+ * @brief	Reset an initialized EmbedDB instance in-place, truncating storage without freeing/reallocating memory.
+ * @param	state	embedDB algorithm state structure
+ * @return	EMBEDDB_OK on success, negative embedDBStatus on error.
+ */
+int8_t embedDBReset(embedDBState *state);
+
+/**
+ * @brief	Prune full erase blocks whose records all have keys strictly less than cutoffKey.
+ * @param	state			embedDB algorithm state structure
+ * @param	cutoffKey		Exclusive upper bound key for pruning
+ * @param	outPrunedPages	Optional output pointer receiving number of erased pages
+ * @return	EMBEDDB_OK on success, negative embedDBStatus on error.
+ */
+int8_t embedDBPruneBeforeKey(embedDBState *state, const void *cutoffKey, uint32_t *outPrunedPages);
+
+/**
+ * @brief	Return tracked record count across committed pages and write buffer.
+ */
+uint64_t embedDBGetRecordCount(const embedDBState *state);
+
+/**
+ * @brief	Copy the most recently inserted key into outKey (O(1), zero disk I/O).
+ * @return	EMBEDDB_OK on success, EMBEDDB_ERR_NOT_FOUND if empty, EMBEDDB_ERR_NULL on null args.
+ */
+int8_t embedDBGetLastKey(const embedDBState *state, void *outKey);
+
+/**
+ * @brief	Retrieve the minimum and/or maximum keys currently stored in the database.
+ * @param	state		embedDB algorithm state structure
+ * @param	outMinKey	Optional output buffer (keySize bytes) for smallest key
+ * @param	outMaxKey	Optional output buffer (keySize bytes) for largest key
+ * @return	EMBEDDB_OK on success, EMBEDDB_ERR_NOT_FOUND if empty, negative on error.
+ */
+int8_t embedDBGetKeyRange(embedDBState *state, void *outMinKey, void *outMaxKey);
+
+/**
+ * @brief	Populate structured runtime statistics without using stdio/printf.
+ * @return	EMBEDDB_OK on success, EMBEDDB_ERR_NULL on null args.
+ */
+int8_t embedDBGetStats(const embedDBState *state, embedDBStats *outStats);
 
 /**
  * @brief	Return next key, data, variable data set for iterator

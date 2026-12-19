@@ -107,17 +107,63 @@ void splineInit(spline *spl, id_t size, size_t maxError, uint8_t keySize) {
 }
 
 /**
+ * @brief    Exact 64x64 -> 128-bit unsigned multiplication (portable ISO C11).
+ */
+static inline void spline_mul_u64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    *lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+/**
+ * @brief    Overflow-free signed cross-product comparison of (y1 * x2) vs (y2 * x1).
+ * @return   1 if y1*x2 > y2*x1, -1 if y1*x2 < y2*x1, 0 if equal.
+ */
+static inline int8_t spline_compare_cross(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
+    int neg1 = (y1 < 0 && x2 > 0);
+    int neg2 = (y2 < 0 && x1 > 0);
+    if (neg1 != neg2) {
+        return neg1 ? -1 : 1;
+    }
+
+    uint64_t abs_y1 = (y1 < 0) ? ((uint64_t)(-(y1 + 1)) + 1ULL) : (uint64_t)y1;
+    uint64_t abs_y2 = (y2 < 0) ? ((uint64_t)(-(y2 + 1)) + 1ULL) : (uint64_t)y2;
+
+    uint64_t hi1 = 0, lo1 = 0, hi2 = 0, lo2 = 0;
+    spline_mul_u64(abs_y1, x2, &hi1, &lo1);
+    spline_mul_u64(abs_y2, x1, &hi2, &lo2);
+
+    int cmp = 0;
+    if (hi1 != hi2) {
+        cmp = (hi1 > hi2) ? 1 : -1;
+    } else if (lo1 != lo2) {
+        cmp = (lo1 > lo2) ? 1 : -1;
+    }
+    return neg1 ? (int8_t)(-cmp) : (int8_t)cmp;
+}
+
+/**
  * @brief    Check if first line is to the left (counter-clockwise) of the second.
  */
 static inline int8_t splineIsLeft(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
-    return y1 * x2 > y2 * x1;
+    return (spline_compare_cross(x1, y1, x2, y2) > 0) ? 1 : 0;
 }
 
 /**
  * @brief    Check if first line is to the right (clockwise) of the second.
  */
 static inline int8_t splineIsRight(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
-    return y1 * x2 < y2 * x1;
+    return (spline_compare_cross(x1, y1, x2, y2) < 0) ? 1 : 0;
 }
 
 /**
@@ -176,21 +222,20 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
     memcpy(&lowerKey, spl->lower, spl->keySize);
     memcpy(&lastPage, (int8_t *)lastPointLocation + spl->keySize, sizeof(uint32_t));
 
-    uint64_t xdiff, upperXDiff, lowerXDiff = 0;
-    uint32_t ydiff, upperYDiff = 0;
-    int64_t lowerYDiff = 0; /* This may be negative */
+    uint64_t xdiff = 0, upperXDiff = 0, lowerXDiff = 0;
+    uint32_t upperPageVal = 0, lowerPageVal = 0;
+    memcpy(&upperPageVal, (int8_t *)spl->upper + spl->keySize, sizeof(uint32_t));
+    memcpy(&lowerPageVal, (int8_t *)spl->lower + spl->keySize, sizeof(uint32_t));
 
     xdiff = keyVal - lastPointKey;
-    ydiff = page - lastPage;
+    int64_t ydiff = (int64_t)page - (int64_t)lastPage;
     upperXDiff = upperKey - lastPointKey;
-    memcpy(&upperYDiff, (int8_t *)spl->upper + spl->keySize, sizeof(uint32_t));
-    upperYDiff -= lastPage;
+    int64_t upperYDiff = (int64_t)upperPageVal - (int64_t)lastPage;
     lowerXDiff = lowerKey - lastPointKey;
-    memcpy(&lowerYDiff, (int8_t *)spl->lower + spl->keySize, sizeof(uint32_t));
-    lowerYDiff -= lastPage;
+    int64_t lowerYDiff = (int64_t)lowerPageVal - (int64_t)lastPage;
 
     if (spl->count >= spl->size) {
-        int8_t eraseResult = splineErase(spl, spl->eraseSize);
+        (void)splineErase(spl, spl->eraseSize);
     }
 
     /* Check if next point still in error corridor */
@@ -213,24 +258,26 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
 
         /* If we add a point, we might need to erase again */
         if (spl->count >= spl->size) {
-            int8_t eraseResult = splineErase(spl, spl->eraseSize);
+            (void)splineErase(spl, spl->eraseSize);
         }
 
     } else {
         /* Check if must update upper or lower limits */
+        uint32_t candUpperPage = page + spl->maxError;
+        uint32_t candLowerPage = page < spl->maxError ? 0 : page - spl->maxError;
+        int64_t candUpperYDiff = (int64_t)candUpperPage - (int64_t)lastPage;
+        int64_t candLowerYDiff = (int64_t)candLowerPage - (int64_t)lastPage;
 
         /* Upper limit */
-        if (splineIsLeft(upperXDiff, upperYDiff, xdiff, page + spl->maxError - lastPage) == 1) {
+        if (splineIsLeft(upperXDiff, upperYDiff, xdiff, candUpperYDiff) == 1) {
             memcpy(spl->upper, key, spl->keySize);
-            uint32_t upperPage = page + spl->maxError;
-            memcpy((int8_t *)spl->upper + spl->keySize, &upperPage, sizeof(uint32_t));
+            memcpy((int8_t *)spl->upper + spl->keySize, &candUpperPage, sizeof(uint32_t));
         }
 
         /* Lower limit */
-        if (splineIsRight(lowerXDiff, lowerYDiff, xdiff, (page < spl->maxError ? 0 : page - spl->maxError) - lastPage) == 1) {
+        if (splineIsRight(lowerXDiff, lowerYDiff, xdiff, candLowerYDiff) == 1) {
             memcpy(spl->lower, key, spl->keySize);
-            uint32_t lowerPage = page < spl->maxError ? 0 : page - spl->maxError;
-            memcpy((int8_t *)spl->lower + spl->keySize, &lowerPage, sizeof(uint32_t));
+            memcpy((int8_t *)spl->lower + spl->keySize, &candLowerPage, sizeof(uint32_t));
         }
     }
 
@@ -318,42 +365,37 @@ uint32_t splineSize(spline *spl) {
 }
 
 /**
- * @brief	Performs a recursive binary search on the spine points for a key
- * @param	arr			Array of spline points to search through
- * @param	low		    Lower search bound (Index of spline point)
- * @param	high	    Higher search bound (Index of spline point)
- * @param	key		    Key to search for
- * @param	compareKey	Function to compare keys
- * @return	Index of spline point that is the upper end of the spline segment that contains the key
+ * @brief	Performs an iterative binary search on the spline points for a key (O(1) stack).
  */
 size_t pointsBinarySearch(spline *spl, int low, int high, void *key, int8_t compareKey(void *, void *)) {
-    int32_t mid;
-    if (high >= low) {
-        mid = low + (high - low) / 2;
+    while (high >= low) {
+        int32_t mid = low + (high - low) / 2;
 
-        // If mid is zero, then low = 0 and high = 1. Therefore there is only one spline segment and we return 1, the upper bound.
+        /* If mid is zero, low = 0 and high <= 1 => upper bound of segment 0 is index 1. */
         if (mid == 0) {
             return 1;
         }
 
-        void *midSplinePoint = splinePointLocation(spl, mid);
-        void *midSplineMinusOnePoint = splinePointLocation(spl, mid - 1);
+        void *midSplinePoint = splinePointLocation(spl, (size_t)mid);
+        void *midSplineMinusOnePoint = splinePointLocation(spl, (size_t)(mid - 1));
 
-        if (compareKey(midSplinePoint, key) >= 0 && compareKey(midSplineMinusOnePoint, key) <= 0)
-            return mid;
+        int8_t cmpMid = compareKey(midSplinePoint, key);
+        if (cmpMid >= 0 && compareKey(midSplineMinusOnePoint, key) <= 0) {
+            return (size_t)mid;
+        }
 
-        if (compareKey(midSplinePoint, key) > 0)
-            return pointsBinarySearch(spl, low, mid - 1, key, compareKey);
-
-        return pointsBinarySearch(spl, mid + 1, high, key, compareKey);
+        if (cmpMid > 0) {
+            high = mid - 1;
+        } else {
+            low = mid + 1;
+        }
     }
 
-    mid = low + (high - low) / 2;
+    int32_t mid = low + (high - low) / 2;
     if (mid >= high) {
-        return high;
-    } else {
-        return low;
+        return (high < 1) ? 1U : (size_t)high;
     }
+    return (low < 1) ? 1U : (size_t)low;
 }
 
 /**
@@ -366,33 +408,44 @@ size_t pointsBinarySearch(spline *spl, int low, int high, void *key, int8_t comp
  * @param	high		A return value for the largest page it could be on
  */
 void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t *loc, id_t *low, id_t *high) {
+    if (spl == NULL || key == NULL || compareKey == NULL || loc == NULL || low == NULL || high == NULL || spl->count == 0) {
+        if (loc != NULL) {
+            *loc = 0;
+        }
+        if (low != NULL) {
+            *low = 0;
+        }
+        if (high != NULL) {
+            *high = 0;
+        }
+        return;
+    }
+
     size_t pointIdx;
-    uint64_t keyVal = 0, smallestKeyVal = 0, largestKeyVal = 0;
+    uint64_t keyVal = 0;
     void *smallestSplinePoint = splinePointLocation(spl, 0);
     void *largestSplinePoint = splinePointLocation(spl, spl->count - 1);
     memcpy(&keyVal, key, spl->keySize);
-    memcpy(&smallestKeyVal, smallestSplinePoint, spl->keySize);
-    memcpy(&largestKeyVal, largestSplinePoint, spl->keySize);
 
-    if (compareKey(key, splinePointLocation(spl, 0)) < 0 || spl->count <= 1) {
+    if (compareKey(key, smallestSplinePoint) < 0 || spl->count <= 1) {
         // Key is smaller than any we have on record
-        uint32_t lowEstimate, highEstimate, locEstimate = 0;
+        uint32_t lowEstimate = 0, highEstimate = 0, locEstimate = 0;
         memcpy(&lowEstimate, (int8_t *)spl->firstSplinePoint + spl->keySize, sizeof(uint32_t));
         memcpy(&highEstimate, (int8_t *)smallestSplinePoint + spl->keySize, sizeof(uint32_t));
-        locEstimate = (lowEstimate + highEstimate) / 2;
+        locEstimate = lowEstimate + (highEstimate - lowEstimate) / 2U;
 
         memcpy(loc, &locEstimate, sizeof(uint32_t));
         memcpy(low, &lowEstimate, sizeof(uint32_t));
         memcpy(high, &highEstimate, sizeof(uint32_t));
         return;
-    } else if (compareKey(key, splinePointLocation(spl, spl->count - 1)) > 0) {
+    } else if (compareKey(key, largestSplinePoint) > 0) {
         memcpy(loc, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
         memcpy(low, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
         memcpy(high, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
         return;
     } else {
-        // Perform a binary seach to find the spline point above the key we're looking for
-        pointIdx = pointsBinarySearch(spl, 0, spl->count - 1, key, compareKey);
+        // Perform an iterative binary search to find the spline point above the key we're looking for
+        pointIdx = pointsBinarySearch(spl, 0, (int)(spl->count - 1), key, compareKey);
     }
 
     // Interpolate between two spline points
@@ -406,14 +459,34 @@ void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t 
     memcpy(&downKeyVal, downKey, spl->keySize);
     memcpy(&upKeyVal, upKey, spl->keySize);
 
-    // Estimate location as page number
-    // Keydiff * slope + y
-    id_t locationEstimate = (id_t)((keyVal - downKeyVal) * (upPage - downPage) / (long double)(upKeyVal - downKeyVal)) + downPage;
+    // Estimate location as page number (exact integer math when overflow-free, guarded against div-by-zero)
+    id_t locationEstimate = downPage;
+    if (upKeyVal > downKeyVal && keyVal >= downKeyVal && upPage > downPage) {
+        uint64_t dx = keyVal - downKeyVal;
+        uint64_t span = upKeyVal - downKeyVal;
+        uint64_t dy = (uint64_t)(upPage - downPage);
+        uint64_t offset = 0;
+        if (dx <= UINT64_MAX / dy) {
+            offset = (dx * dy) / span;
+        } else {
+            double est = ((double)dx * (double)dy) / (double)span;
+            if (est < 0.0) {
+                est = 0.0;
+            } else if (est > (double)dy) {
+                est = (double)dy;
+            }
+            offset = (uint64_t)est;
+        }
+        if (offset > dy) {
+            offset = dy;
+        }
+        locationEstimate = downPage + (id_t)offset;
+    }
     memcpy(loc, &locationEstimate, sizeof(id_t));
 
     // Set error bounds based on maxError from spline construction
-    id_t lowEstiamte = (spl->maxError > locationEstimate) ? 0 : locationEstimate - spl->maxError;
-    memcpy(low, &lowEstiamte, sizeof(id_t));
+    id_t lowEstimate = (spl->maxError > locationEstimate) ? 0 : locationEstimate - spl->maxError;
+    memcpy(low, &lowEstimate, sizeof(id_t));
     void *lastSplinePoint = splinePointLocation(spl, spl->count - 1);
     uint32_t lastSplinePointPage = 0;
     memcpy(&lastSplinePointPage, (int8_t *)lastSplinePoint + spl->keySize, sizeof(uint32_t));
@@ -439,6 +512,17 @@ void splineClose(spline *spl) {
     spl->lower = NULL;
     spl->upper = NULL;
     spl->firstSplinePoint = NULL;
+}
+
+void splineReset(spline *spl) {
+    if (spl == NULL) {
+        return;
+    }
+    spl->count = 0;
+    spl->pointsStartIndex = 0;
+    spl->lastLoc = 0;
+    spl->numAddCalls = 0;
+    spl->tempLastPoint = 0;
 }
 
 /**

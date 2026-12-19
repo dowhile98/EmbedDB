@@ -139,6 +139,12 @@ void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t 
 void splineClose(spline *spl);
 
 /**
+ * @brief    Reset spline contents in-place without freeing or reallocating backing memory.
+ * @param    spl        Spline structure
+ */
+void splineReset(spline *spl);
+
+/**
  * @brief   Removes points from the spline
  * @param   spl         The spline structure to search
  * @param   numPoints   The number of points to remove from the spline
