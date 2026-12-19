@@ -175,6 +175,7 @@ int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataS
 uint32_t cleanSpline(embedDBState *state, uint32_t minPageNumber);
 void readToWriteBuf(embedDBState *state);
 void readToWriteBufVar(embedDBState *state);
+static id_t find_first_disk_page_ge(embedDBState *state, const void *minKey);
 
 void printBitmap(char *bm) {
 #ifndef EMBEDDB_NO_STDIO
@@ -1935,14 +1936,10 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
     }
 #endif
 
-    /* Determine which data page should be the first examined if there is a min key and that we have spline points */
-    if (state->spl != NULL && state->spl->count != 0 && it->minKey != NULL && !(EMBEDDB_USING_BINARY_SEARCH(state->parameters))) {
-        /* Spline search */
-        uint32_t location, lowbound, highbound = 0;
-        splineFind(state->spl, it->minKey, state->compareKey, &location, &lowbound, &highbound);
-
-        // Use the low bound as the start for our search
-        it->nextDataPage = EMBEDDB_MAX(lowbound, state->minDataPageId);
+    /* Locate exact first page containing keys >= minKey via Spline + binary search O(log N) */
+    if (it->minKey != NULL && state->nextDataPageId > state->minDataPageId) {
+        id_t firstPage = find_first_disk_page_ge(state, it->minKey);
+        it->nextDataPage = (firstPage != EMBEDDB_INVALID_PAGE_ID) ? firstPage : state->nextDataPageId;
     } else {
         it->nextDataPage = state->minDataPageId;
     }

@@ -866,6 +866,75 @@ void test_b4_rlc_wrap_prune_and_recovery(void) {
     memStoreFree(&store);
 }
 
+void test_b4_forward_iterator_minkey_seek_is_logarithmic(void) {
+    MemStore store;
+    memStoreInit(&store, 128, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t buf[2 * 512];
+
+    /* 1. Binary-search mode (no spline): 100 full pages + 2 write-buffer records */
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, buf, sizeof(buf), 128, 512, 120,
+                    EMBEDDB_RESET_DATA | EMBEDDB_USE_BINARY_SEARCH, NULL);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+
+    const uint32_t total = 100U * state.maxRecordsPerPage + 2U; /* 402 records */
+    uint8_t payload[120];
+    for (uint32_t k = 0; k < total; k++) {
+        memset(payload, (int)(k & 0xFFU), sizeof(payload));
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+
+    /* Seek near the end (key 390): MUST be O(log N) reads (< 15), NOT linear 97 reads */
+    uint32_t minK = 390U;
+    embedDBIterator it;
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    store.readCount = 0;
+    embedDBInitIterator(&state, &it);
+
+    uint32_t keyOut = 0;
+    uint8_t dataOut[120];
+    TEST_ASSERT_EQUAL_INT8(1, embedDBNext(&state, &it, &keyOut, dataOut));
+    TEST_ASSERT_EQUAL_UINT32(390U, keyOut);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)(390U & 0xFFU), dataOut[0]);
+    TEST_ASSERT_LESS_THAN_UINT32(15U, store.readCount);
+    embedDBCloseIterator(&it);
+
+    /* Seek strictly into write buffer (key 401): skips all 100 disk pages in O(log N) */
+    minK = total - 1U;
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    store.readCount = 0;
+    embedDBInitIterator(&state, &it);
+    TEST_ASSERT_EQUAL_INT8(1, embedDBNext(&state, &it, &keyOut, dataOut));
+    TEST_ASSERT_EQUAL_UINT32(total - 1U, keyOut);
+    TEST_ASSERT_EQUAL_INT8(0, embedDBNext(&state, &it, &keyOut, dataOut));
+    TEST_ASSERT_LESS_THAN_UINT32(15U, store.readCount);
+    embedDBCloseIterator(&it);
+
+    embedDBClose(&state);
+
+    /* 2. Reopen with sparse spline (numSplinePoints = 4) and verify O(log N) seek */
+    embedDBState splState;
+    initSimpleState(&splState, &store, &iface, buf, sizeof(buf), 128, 512, 120, 0, NULL);
+    splState.numSplinePoints = 4;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&splState, 1));
+
+    minK = 385U;
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    store.readCount = 0;
+    embedDBInitIterator(&splState, &it);
+    TEST_ASSERT_EQUAL_INT8(1, embedDBNext(&splState, &it, &keyOut, dataOut));
+    TEST_ASSERT_EQUAL_UINT32(385U, keyOut);
+    TEST_ASSERT_LESS_THAN_UINT32(15U, store.readCount);
+    embedDBCloseIterator(&it);
+
+    embedDBClose(&splState);
+    memStoreFree(&store);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_e09_metadata_counts_range_stats_and_reset_no_realloc);
@@ -880,5 +949,6 @@ int main(void) {
     RUN_TEST(test_b4_iterator_skip_forward_and_reverse_o1_page_jump);
     RUN_TEST(test_b4_copy_filtered_selective_group_compaction);
     RUN_TEST(test_b4_rlc_wrap_prune_and_recovery);
+    RUN_TEST(test_b4_forward_iterator_minkey_seek_is_logarithmic);
     return UNITY_END();
 }
