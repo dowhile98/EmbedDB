@@ -694,6 +694,25 @@ embedDBGetStats(state, &stats);
 /* Build strictly monotonic 64-bit composite keys (safe against bursts & clock rollback) */
 uint64_t nextKey = embedDBMakeMonotonicKey(epochSeconds, 16, lastK, hasLastKey);
 
+/* Range summary (O(log N) COUNT/MIN/MAX over [fromKey, toKey]) and fast OFFSET skip */
+uint64_t rangeCount = 0, skipped = 0;
+uint64_t firstInRange = 0, lastInRange = 0;
+embedDBGetRangeSummary(state, &fromKey, &toKey, &rangeCount, &firstInRange, &lastInRange);
+
+embedDBIterator pageIt = {0};
+pageIt.minKey = &fromKey;
+pageIt.maxKey = &toKey;
+embedDBInitReverseIterator(state, &pageIt);
+embedDBIteratorSkip(state, &pageIt, 50 /* OFFSET */, 1 /* reverse */, &skipped);
+while (embedDBPrev(state, &pageIt, &keyOut, dataOut) == 1) {
+    /* Read paginated slice */
+}
+embedDBCloseIterator(&pageIt);
+
+/* Selective compaction / filtered copy (e.g. delete records matching a group) */
+uint64_t kept = 0, dropped = 0;
+embedDBCopyFiltered(srcState, dstState, myFilterPredicate, userCtx, &kept, &dropped);
+
 /* Truncate and reset an active instance in-place without freeing/reallocating memory */
 embedDBReset(state);
 ```

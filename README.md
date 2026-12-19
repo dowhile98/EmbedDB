@@ -97,8 +97,8 @@ ctest --test-dir build_ctest --output-on-failure
 
 ### Core Embedded Enhancements
 - **Wide record sizes (`uint16_t`):** Supports fixed-size records larger than 127 bytes (up to `pageSize - headerSize`).
-- **Reverse iteration (`DESC`):** `embedDBInitReverseIterator()` and `embedDBPrev()` iterate newest-to-oldest with zero extra RAM.
-- **Native retention pruning:** `embedDBPruneBeforeKey()` erases full blocks older than a cutoff key and cleans spline entries.
+- **Reverse iteration & O(1) pagination (`DESC` / `OFFSET`):** `embedDBInitReverseIterator()`, `embedDBPrev()`, `embedDBGetRangeSummary()` (O(log N) `COUNT/MIN/MAX` over `[minKey, maxKey]`), and `embedDBIteratorSkip()` (O(1) multi-page jump for `OFFSET`).
+- **Native retention pruning & filtered compaction:** `embedDBPruneBeforeKey()` erases full blocks older than a cutoff key, and `embedDBCopyFiltered()` copies records matching a predicate into a compacted destination instance.
 - **In-place lifecycle & O(1) metadata:** `embedDBReset()` (zero reallocations), `embedDBGetRecordCount()`, `embedDBGetLastKey()`, `embedDBGetKeyRange()`, `embedDBGetStats()`, and `embedDBMakeMonotonicKey()`.
 - **Optional per-page CRC-32 integrity:** `EMBEDDB_USE_CRC` detects torn writes and bit-flips (`EMBEDDB_ERR_CORRUPT`), integrating cleanly with Record-Level Consistency (RLC) recovery.
 - **O(log N) recovery & exact 128-bit spline math:** Fast startup for both normal and RLC modes, iterative spline binary search (O(1) stack), and overflow-free 64-bit timestamp keys.

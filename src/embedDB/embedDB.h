@@ -511,6 +511,63 @@ int8_t embedDBGetKeyRange(embedDBState *state, void *outMinKey, void *outMaxKey)
 int8_t embedDBGetStats(const embedDBState *state, embedDBStats *outStats);
 
 /**
+ * @brief	Compute record count and/or first/last keys within an inclusive [minKey, maxKey] range.
+ *
+ * Equivalent to SQL `SELECT COUNT(*), MIN(key), MAX(key) WHERE key BETWEEN minKey AND maxKey`.
+ * Runs in O(log N) I/O when interior pages are full (!hasPartialFlushes), or reads only page
+ * headers across interior pages when partial flushes exist.
+ *
+ * @param	state		embedDB algorithm state structure
+ * @param	minKey		Optional inclusive lower key bound (NULL = unbounded start)
+ * @param	maxKey		Optional inclusive upper key bound (NULL = unbounded end)
+ * @param	outCount	Optional output pointer receiving matching record count (0 if empty)
+ * @param	outFirstKey	Optional output buffer (keySize bytes) for smallest key in range
+ * @param	outLastKey	Optional output buffer (keySize bytes) for largest key in range
+ * @return	EMBEDDB_OK on success (even when empty), negative embedDBStatus on error.
+ */
+int8_t embedDBGetRangeSummary(embedDBState *state, const void *minKey, const void *maxKey,
+                              uint64_t *outCount, void *outFirstKey, void *outLastKey);
+
+/**
+ * @brief	Advance a forward or reverse iterator by up to @p skipCount matching records (SQL OFFSET).
+ *
+ * When no data-value filters (minData/maxData) are active, skips full pages in O(1) I/O
+ * (when !hasPartialFlushes) or by page header counts without copying individual records.
+ *
+ * @param	state		embedDB algorithm state structure
+ * @param	it			Initialized forward or reverse iterator
+ * @param	skipCount	Number of matching records to skip
+ * @param	isReverse	0 for forward iterator (embedDBNext), non-zero for reverse (embedDBPrev)
+ * @param	outSkipped	Optional output pointer receiving actual number of skipped records
+ * @return	EMBEDDB_OK on success, negative embedDBStatus on error.
+ */
+int8_t embedDBIteratorSkip(embedDBState *state, embedDBIterator *it, uint64_t skipCount,
+                           uint8_t isReverse, uint64_t *outSkipped);
+
+/**
+ * @brief	Filter predicate callback for embedDBCopyFiltered().
+ * @return	Non-zero to keep the record, 0 to drop it.
+ */
+typedef int8_t (*embedDBFilterFn)(const void *key, const void *data, void *userCtx);
+
+/**
+ * @brief	Copy records from @p src into @p dst matching @p predicate (selective compaction/delete).
+ *
+ * Scans @p src in ascending key order (including unflushed write buffer) using zero extra
+ * record buffers and inserts matching records into @p dst.
+ *
+ * @param	src			Initialized source EmbedDB instance
+ * @param	dst			Initialized destination EmbedDB instance (must be distinct from src, matching keySize/dataSize)
+ * @param	predicate	Filter predicate (NULL keeps all records)
+ * @param	userCtx		Opaque context pointer passed to @p predicate
+ * @param	outKept		Optional output counter of copied records
+ * @param	outDropped	Optional output counter of dropped records
+ * @return	EMBEDDB_OK on success, negative embedDBStatus on error.
+ */
+int8_t embedDBCopyFiltered(embedDBState *src, embedDBState *dst, embedDBFilterFn predicate,
+                           void *userCtx, uint64_t *outKept, uint64_t *outDropped);
+
+/**
  * @brief	Return next key, data, variable data set for iterator
  * @param	state	embedDB algorithm state structure
  * @param	it		embedDB iterator state structure

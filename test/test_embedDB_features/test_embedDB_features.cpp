@@ -578,6 +578,216 @@ void test_e13_large_record_nearly_full_page_no_init_overflow(void) {
     memStoreFree(&store);
 }
 
+/* ===== Block 4: RangeSummary, IteratorSkip, CopyFiltered & Partial-Flush Recovery ===== */
+
+typedef struct {
+    uint8_t dropGroup;
+} GroupDropCtx;
+
+static int8_t keepOtherGroupPredicate(const void *key, const void *data, void *userCtx) {
+    (void)key;
+    const uint8_t *bytes = (const uint8_t *)data;
+    const GroupDropCtx *ctx = (const GroupDropCtx *)userCtx;
+    return (bytes[0] != ctx->dropGroup) ? 1 : 0;
+}
+
+void test_b4_range_summary_logarithmic_and_exact_with_partial_flushes(void) {
+    MemStore store;
+    memStoreInit(&store, 128, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t buf[2 * 512];
+
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, buf, sizeof(buf), 128, 512, 120, EMBEDDB_RESET_DATA, NULL);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+
+    /* Insert 202 records: 50 full pages (4 recs/page) + 2 in write buffer. Keys: 1000, 1010, ..., 3010 */
+    uint8_t payload[120];
+    memset(payload, 0x42, sizeof(payload));
+    for (uint32_t i = 0; i < 202; i++) {
+        uint32_t k = 1000U + i * 10U;
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+
+    /* Full range spanning 50 disk pages + write buffer -> O(log N) reads (far fewer than 50!) */
+    store.readCount = 0;
+    uint32_t fromK = 1055U; /* first match: 1060 (index 6) */
+    uint32_t toK = 3005U;   /* last match:  3000 (index 200, in write buffer!) */
+    uint64_t cnt = 0;
+    uint32_t firstK = 0, lastK = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGetRangeSummary(&state, &fromK, &toK, &cnt, &firstK, &lastK));
+    TEST_ASSERT_EQUAL_UINT64(195, cnt); /* indices 6..200 inclusive = 195 */
+    TEST_ASSERT_EQUAL_UINT32(1060U, firstK);
+    TEST_ASSERT_EQUAL_UINT32(3000U, lastK);
+    TEST_ASSERT_LESS_THAN_UINT32(20, store.readCount);
+
+    /* Empty gap between two adjacent keys (1012..1018) */
+    uint32_t gapA = 1012U, gapB = 1018U;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGetRangeSummary(&state, &gapA, &gapB, &cnt, &firstK, &lastK));
+    TEST_ASSERT_EQUAL_UINT64(0, cnt);
+
+    /* Unbounded summary matches embedDBGetRecordCount */
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGetRangeSummary(&state, NULL, NULL, &cnt, &firstK, &lastK));
+    TEST_ASSERT_EQUAL_UINT64(202, cnt);
+    TEST_ASSERT_EQUAL_UINT32(1000U, firstK);
+    TEST_ASSERT_EQUAL_UINT32(3010U, lastK);
+
+    /* Now create partial flushes, close, reopen and verify recovery detects partial flushes -> exact count! */
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBFlush(&state)); /* partial page with 2 recs */
+    uint32_t extraK = 3020U;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &extraK, payload));
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBFlush(&state)); /* partial page with 1 rec */
+    uint32_t extraK2 = 3030U;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &extraK2, payload));
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBFlush(&state)); /* partial page with 1 rec */
+    embedDBClose(&state);
+
+    embedDBState state2;
+    initSimpleState(&state2, &store, &iface, buf, sizeof(buf), 128, 512, 120, 0, NULL);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state2, 1));
+    uint32_t fromPartial = 2960U; /* spans full page + 3 partial pages */
+    uint32_t toPartial = 3030U;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGetRangeSummary(&state2, &fromPartial, &toPartial, &cnt, &firstK, &lastK));
+    /* Keys: 2960, 2970, 2980, 2990, 3000, 3010, 3020, 3030 = 8 records */
+    TEST_ASSERT_EQUAL_UINT64(8, cnt);
+    TEST_ASSERT_EQUAL_UINT32(2960U, firstK);
+    TEST_ASSERT_EQUAL_UINT32(3030U, lastK);
+
+    embedDBClose(&state2);
+    memStoreFree(&store);
+}
+
+void test_b4_iterator_skip_forward_and_reverse_o1_page_jump(void) {
+    MemStore store;
+    memStoreInit(&store, 128, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t buf[2 * 512];
+
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, buf, sizeof(buf), 128, 512, 120, EMBEDDB_RESET_DATA, NULL);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+
+    /* Insert 202 records: keys 0..201 (50 full pages + 2 in write buffer) */
+    uint8_t payload[120];
+    for (uint32_t k = 0; k < 202; k++) {
+        memset(payload, (int)(k & 0xFFU), sizeof(payload));
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+
+    /* 1. Forward skip: range [10, 195], skip OFFSET 120 -> next key MUST be 130, with O(log N) reads! */
+    uint32_t minK = 10U, maxK = 195U;
+    embedDBIterator it;
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    it.maxKey = &maxK;
+    embedDBInitIterator(&state, &it);
+
+    store.readCount = 0;
+    uint64_t skipped = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBIteratorSkip(&state, &it, 120, 0, &skipped));
+    TEST_ASSERT_EQUAL_UINT64(120, skipped);
+    TEST_ASSERT_LESS_THAN_UINT32(15, store.readCount);
+
+    uint32_t keyOut = 0;
+    uint8_t dataOut[120];
+    TEST_ASSERT_EQUAL_INT8(1, embedDBNext(&state, &it, &keyOut, dataOut));
+    TEST_ASSERT_EQUAL_UINT32(130U, keyOut);
+    TEST_ASSERT_EQUAL_UINT8(130U, dataOut[0]);
+    embedDBCloseIterator(&it);
+
+    /* 2. Reverse skip: range [10, 201], skip OFFSET 150 -> next key MUST be 201 - 150 = 51, O(log N) reads! */
+    maxK = 201U;
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    it.maxKey = &maxK;
+    embedDBInitReverseIterator(&state, &it);
+
+    store.readCount = 0;
+    skipped = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBIteratorSkip(&state, &it, 150, 1, &skipped));
+    TEST_ASSERT_EQUAL_UINT64(150, skipped);
+    TEST_ASSERT_LESS_THAN_UINT32(15, store.readCount);
+
+    TEST_ASSERT_EQUAL_INT8(1, embedDBPrev(&state, &it, &keyOut, dataOut));
+    TEST_ASSERT_EQUAL_UINT32(51U, keyOut);
+    TEST_ASSERT_EQUAL_UINT8(51U, dataOut[0]);
+    embedDBCloseIterator(&it);
+
+    /* 3. Skip past end of range returns actual skipped count and terminates cleanly */
+    minK = 190U;
+    maxK = 195U; /* 6 records */
+    memset(&it, 0, sizeof(it));
+    it.minKey = &minK;
+    it.maxKey = &maxK;
+    embedDBInitReverseIterator(&state, &it);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBIteratorSkip(&state, &it, 50, 1, &skipped));
+    TEST_ASSERT_EQUAL_UINT64(6, skipped);
+    TEST_ASSERT_EQUAL_INT8(0, embedDBPrev(&state, &it, &keyOut, dataOut));
+    embedDBCloseIterator(&it);
+
+    embedDBClose(&state);
+    memStoreFree(&store);
+}
+
+void test_b4_copy_filtered_selective_group_compaction(void) {
+    MemStore srcStore, dstStore;
+    memStoreInit(&srcStore, 32, 512);
+    memStoreInit(&dstStore, 32, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t srcBuf[2 * 512];
+    uint8_t dstBuf[2 * 512];
+
+    BumpAlloc srcBump, dstBump;
+    memset(&srcBump, 0, sizeof(srcBump));
+    memset(&dstBump, 0, sizeof(dstBump));
+    embedDBAllocator srcAlloc = {bump_alloc, bump_free, &srcBump};
+    embedDBAllocator dstAlloc = {bump_alloc, bump_free, &dstBump};
+
+    embedDBState src, dst;
+    initSimpleState(&src, &srcStore, &iface, srcBuf, sizeof(srcBuf), 32, 512, 64, EMBEDDB_RESET_DATA, &srcAlloc);
+    initSimpleState(&dst, &dstStore, &iface, dstBuf, sizeof(dstBuf), 32, 512, 64, EMBEDDB_RESET_DATA, &dstAlloc);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&src, 1));
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&dst, 1));
+
+    /* Insert 30 alarm-like records across groups 0..3 (payload[0] = group_id), leaving some in write buffer */
+    uint8_t payload[64];
+    for (uint32_t i = 0; i < 30; i++) {
+        uint32_t k = 100U + i;
+        memset(payload, 0, sizeof(payload));
+        payload[0] = (uint8_t)(i % 4U); /* group 0..3 */
+        payload[1] = (uint8_t)i;
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&src, &k, payload));
+    }
+
+    /* Drop group 2 (indices 2, 6, 10, 14, 18, 22, 26 => 7 dropped, 23 kept) */
+    GroupDropCtx ctx = {2U};
+    uint64_t kept = 0, dropped = 0;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBCopyFiltered(&src, &dst, keepOtherGroupPredicate, &ctx, &kept, &dropped));
+    TEST_ASSERT_EQUAL_UINT64(23, kept);
+    TEST_ASSERT_EQUAL_UINT64(7, dropped);
+    TEST_ASSERT_EQUAL_UINT64(23, embedDBGetRecordCount(&dst));
+
+    /* Verify no group 2 records remain in dst and all other records are intact */
+    embedDBIterator it;
+    memset(&it, 0, sizeof(it));
+    embedDBInitIterator(&dst, &it);
+    uint32_t k = 0;
+    uint8_t out[64];
+    uint32_t seen = 0;
+    while (embedDBNext(&dst, &it, &k, out) == 1) {
+        TEST_ASSERT_NOT_EQUAL(2U, out[0]);
+        TEST_ASSERT_EQUAL_UINT32(100U + out[1], k);
+        seen++;
+    }
+    embedDBCloseIterator(&it);
+    TEST_ASSERT_EQUAL_UINT32(23, seen);
+
+    embedDBClose(&src);
+    embedDBClose(&dst);
+    memStoreFree(&srcStore);
+    memStoreFree(&dstStore);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_e09_metadata_counts_range_stats_and_reset_no_realloc);
@@ -588,5 +798,8 @@ int main(void) {
     RUN_TEST(test_e11_put_across_pages_performs_zero_disk_reads);
     RUN_TEST(test_e15_monotonic_key_helper_burst_and_clock_rollback);
     RUN_TEST(test_e13_large_record_nearly_full_page_no_init_overflow);
+    RUN_TEST(test_b4_range_summary_logarithmic_and_exact_with_partial_flushes);
+    RUN_TEST(test_b4_iterator_skip_forward_and_reverse_o1_page_jump);
+    RUN_TEST(test_b4_copy_filtered_selective_group_compaction);
     return UNITY_END();
 }

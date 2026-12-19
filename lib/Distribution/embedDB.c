@@ -1157,6 +1157,9 @@ int8_t embedDBInitDataFromFile(embedDBState* state) {
             memcpy(state->lastKey, embedDBGetMaxKey(state, buffer), state->keySize);
             state->hasLastKey = 1;
         }
+        if (lastCount < state->maxRecordsPerPage) {
+            state->hasPartialFlushes = 1;
+        }
         id_t diskPages = state->nextDataPageId - state->minDataPageId;
         state->totalRecords = (diskPages > 0)
                                   ? ((uint64_t)(diskPages - 1U) * (uint64_t)state->maxRecordsPerPage + (uint64_t)lastCount)
@@ -1363,6 +1366,9 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState* state) {
             memcpy(state->lastKey, embedDBGetMaxKey(state, buffer), state->keySize);
             state->hasLastKey = 1;
         }
+        if (lastDiskCount < state->maxRecordsPerPage) {
+            state->hasPartialFlushes = 1;
+        }
     }
     count_t wbCount = EMBEDDB_GET_COUNT(state->buffer);
     if (wbCount > 0) {
@@ -1402,6 +1408,9 @@ void embedDBInitSplineFromFile(embedDBState* state) {
     for (id_t offset = 0; offset < numberOfPagesToRead; offset += step) {
         id_t pageNum = state->minDataPageId + offset;
         if (readPage(state, pageNum % state->numDataPages) == 0) {
+            if (EMBEDDB_GET_COUNT(buffer) < state->maxRecordsPerPage) {
+                state->hasPartialFlushes = 1;
+            }
             splineAdd(state->spl, embedDBGetMinKey(state, buffer), pageNum);
             lastAddedPage = pageNum;
         }
@@ -3783,6 +3792,674 @@ int8_t embedDBGetStats(const embedDBState* state, embedDBStats* outStats) {
     outStats->numDataPagesTotal = state->numDataPages;
     outStats->totalRecords = state->totalRecords;
     outStats->maxError = state->maxError;
+    return EMBEDDB_OK;
+}
+
+/* ===== Block 4 Surgical Capabilities: RangeSummary, IteratorSkip, CopyFiltered ===== */
+
+static int32_t find_first_rec_ge_in_page(embedDBState* state, const void* buf, const void* minKey) {
+    count_t recCount = EMBEDDB_GET_COUNT(buf);
+    if (recCount == 0U) {
+        return -1;
+    }
+    int32_t lo = 0;
+    int32_t hi = (int32_t)recCount - 1;
+    int32_t ans = -1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        void* midKey = (int8_t*)buf + state->headerSize + (size_t)mid * (size_t)state->recordSize;
+        if (state->compareKey(midKey, (void*)minKey) >= 0) {
+            ans = mid;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return ans;
+}
+
+static id_t find_first_disk_page_ge(embedDBState* state, const void* minKey) {
+    if (state->nextDataPageId <= state->minDataPageId) {
+        return EMBEDDB_INVALID_PAGE_ID;
+    }
+    void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+    id_t loPage = state->minDataPageId;
+    id_t hiPage = state->nextDataPageId - 1U;
+
+    if (state->spl != NULL && state->spl->count != 0 && !EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
+        id_t loc = 0, low = 0, high = 0;
+        splineFind(state->spl, (void*)minKey, state->compareKey, &loc, &low, &high);
+        id_t clampedLo = (low < loPage) ? loPage : ((low > hiPage) ? hiPage : low);
+        id_t clampedHi = (high < loPage) ? loPage : ((high > hiPage) ? hiPage : high);
+        if (readPage(state, clampedLo % state->numDataPages) == 0 &&
+            state->compareKey(embedDBGetMaxKey(state, readBuf), (void*)minKey) < 0) {
+            loPage = (clampedLo < hiPage) ? (clampedLo + 1U) : hiPage;
+        }
+        if (clampedHi >= loPage && readPage(state, clampedHi % state->numDataPages) == 0 &&
+            state->compareKey(embedDBGetMaxKey(state, readBuf), (void*)minKey) >= 0) {
+            hiPage = clampedHi;
+        }
+    }
+
+    id_t bestPage = EMBEDDB_INVALID_PAGE_ID;
+    while (loPage <= hiPage) {
+        id_t mid = loPage + (hiPage - loPage) / 2U;
+        if (readPage(state, mid % state->numDataPages) != 0) {
+            return EMBEDDB_INVALID_PAGE_ID;
+        }
+        if (state->compareKey(embedDBGetMaxKey(state, readBuf), (void*)minKey) >= 0) {
+            bestPage = mid;
+            if (mid == loPage) {
+                break;
+            }
+            hiPage = mid - 1U;
+        } else {
+            if (mid == hiPage) {
+                break;
+            }
+            loPage = mid + 1U;
+        }
+    }
+    return bestPage;
+}
+
+static id_t find_last_disk_page_le(embedDBState* state, const void* maxKey) {
+    if (state->nextDataPageId <= state->minDataPageId) {
+        return EMBEDDB_INVALID_PAGE_ID;
+    }
+    void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+    id_t loPage = state->minDataPageId;
+    id_t hiPage = state->nextDataPageId - 1U;
+
+    if (state->spl != NULL && state->spl->count != 0 && !EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
+        id_t loc = 0, low = 0, high = 0;
+        splineFind(state->spl, (void*)maxKey, state->compareKey, &loc, &low, &high);
+        id_t clampedHi = (high > hiPage) ? hiPage : high;
+        if (clampedHi >= loPage && readPage(state, clampedHi % state->numDataPages) == 0) {
+            if (state->compareKey(embedDBGetMaxKey(state, readBuf), (void*)maxKey) >= 0) {
+                hiPage = clampedHi;
+                if (low > loPage && low <= hiPage && readPage(state, low % state->numDataPages) == 0 &&
+                    state->compareKey(embedDBGetMinKey(state, readBuf), (void*)maxKey) <= 0) {
+                    loPage = low;
+                }
+            } else {
+                loPage = clampedHi;
+            }
+        }
+    }
+
+    id_t bestPage = EMBEDDB_INVALID_PAGE_ID;
+    while (loPage <= hiPage) {
+        id_t mid = loPage + (hiPage - loPage) / 2U;
+        if (readPage(state, mid % state->numDataPages) != 0) {
+            if (mid == 0U) {
+                break;
+            }
+            hiPage = mid - 1U;
+            continue;
+        }
+        if (state->compareKey(embedDBGetMinKey(state, readBuf), (void*)maxKey) <= 0) {
+            bestPage = mid;
+            if (mid == hiPage) {
+                break;
+            }
+            loPage = mid + 1U;
+        } else {
+            if (mid == loPage) {
+                break;
+            }
+            hiPage = mid - 1U;
+        }
+    }
+    return bestPage;
+}
+
+int8_t embedDBGetRangeSummary(embedDBState* state, const void* minKey, const void* maxKey,
+                              uint64_t* outCount, void* outFirstKey, void* outLastKey) {
+    if (outCount != NULL) {
+        *outCount = 0;
+    }
+    if (state == NULL || state->buffer == NULL || state->compareKey == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    if (minKey != NULL && maxKey != NULL && state->compareKey((void*)minKey, (void*)maxKey) > 0) {
+        return EMBEDDB_OK;
+    }
+
+    void* writeBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+    void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+    count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+    bool hasDisk = (state->nextDataPageId > state->minDataPageId);
+
+    if (!hasDisk && wbCount == 0U) {
+        return EMBEDDB_OK;
+    }
+
+    /* 1. Locate start (startPage, startRec) */
+    id_t startPage = EMBEDDB_INVALID_PAGE_ID;
+    int32_t startRec = -1;
+    count_t startPageCount = 0;
+    uint8_t firstKeyTmp[8];
+    memset(firstKeyTmp, 0, sizeof(firstKeyTmp));
+
+    if (minKey == NULL) {
+        if (hasDisk) {
+            startPage = state->minDataPageId;
+            if (readPage(state, startPage % state->numDataPages) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
+            startPageCount = EMBEDDB_GET_COUNT(readBuf);
+            if (startPageCount == 0U) {
+                return EMBEDDB_OK;
+            }
+            startRec = 0;
+            memcpy(firstKeyTmp, (int8_t*)readBuf + state->headerSize, state->keySize);
+        } else {
+            startPage = state->nextDataPageId;
+            startPageCount = wbCount;
+            startRec = 0;
+            memcpy(firstKeyTmp, (int8_t*)writeBuf + state->headerSize, state->keySize);
+        }
+    } else {
+        id_t p = hasDisk ? find_first_disk_page_ge(state, minKey) : EMBEDDB_INVALID_PAGE_ID;
+        if (p != EMBEDDB_INVALID_PAGE_ID) {
+            if (readPage(state, p % state->numDataPages) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
+            startPageCount = EMBEDDB_GET_COUNT(readBuf);
+            startRec = find_first_rec_ge_in_page(state, readBuf, minKey);
+            if (startRec >= 0) {
+                startPage = p;
+                memcpy(firstKeyTmp, (int8_t*)readBuf + state->headerSize + (size_t)startRec * state->recordSize,
+                       state->keySize);
+            }
+        }
+        if (startPage == EMBEDDB_INVALID_PAGE_ID && wbCount > 0U) {
+            startRec = find_first_rec_ge_in_page(state, writeBuf, minKey);
+            if (startRec >= 0) {
+                startPage = state->nextDataPageId;
+                startPageCount = wbCount;
+                memcpy(firstKeyTmp, (int8_t*)writeBuf + state->headerSize + (size_t)startRec * state->recordSize,
+                       state->keySize);
+            }
+        }
+    }
+
+    if (startPage == EMBEDDB_INVALID_PAGE_ID || startRec < 0) {
+        return EMBEDDB_OK;
+    }
+
+    /* 2. Locate end (endPage, endRec) */
+    id_t endPage = EMBEDDB_INVALID_PAGE_ID;
+    int32_t endRec = -1;
+    uint8_t lastKeyTmp[8];
+    memset(lastKeyTmp, 0, sizeof(lastKeyTmp));
+
+    if (maxKey == NULL) {
+        if (wbCount > 0U) {
+            endPage = state->nextDataPageId;
+            endRec = (int32_t)wbCount - 1;
+            memcpy(lastKeyTmp, (int8_t*)writeBuf + state->headerSize + (size_t)endRec * state->recordSize,
+                   state->keySize);
+        } else {
+            endPage = state->nextDataPageId - 1U;
+            if (readPage(state, endPage % state->numDataPages) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
+            count_t endCount = EMBEDDB_GET_COUNT(readBuf);
+            if (endCount == 0U) {
+                return EMBEDDB_OK;
+            }
+            endRec = (int32_t)endCount - 1;
+            memcpy(lastKeyTmp, (int8_t*)readBuf + state->headerSize + (size_t)endRec * state->recordSize,
+                   state->keySize);
+        }
+    } else {
+        if (wbCount > 0U && state->compareKey(embedDBGetMinKey(state, writeBuf), (void*)maxKey) <= 0) {
+            endRec = find_last_rec_le_in_page(state, writeBuf, (void*)maxKey);
+            if (endRec >= 0) {
+                endPage = state->nextDataPageId;
+                memcpy(lastKeyTmp, (int8_t*)writeBuf + state->headerSize + (size_t)endRec * state->recordSize,
+                       state->keySize);
+            }
+        }
+        if (endPage == EMBEDDB_INVALID_PAGE_ID && hasDisk) {
+            id_t p = find_last_disk_page_le(state, maxKey);
+            if (p != EMBEDDB_INVALID_PAGE_ID) {
+                if (readPage(state, p % state->numDataPages) != 0) {
+                    return EMBEDDB_ERR_IO;
+                }
+                endRec = find_last_rec_le_in_page(state, readBuf, (void*)maxKey);
+                if (endRec >= 0) {
+                    endPage = p;
+                    memcpy(lastKeyTmp, (int8_t*)readBuf + state->headerSize + (size_t)endRec * state->recordSize,
+                           state->keySize);
+                }
+            }
+        }
+    }
+
+    if (endPage == EMBEDDB_INVALID_PAGE_ID || endRec < 0) {
+        return EMBEDDB_OK;
+    }
+
+    if (startPage > endPage || (startPage == endPage && startRec > endRec)) {
+        return EMBEDDB_OK;
+    }
+
+    /* 3. Compute exact count */
+    uint64_t total = 0;
+    if (startPage == endPage) {
+        total = (uint64_t)(endRec - startRec + 1);
+    } else {
+        uint64_t startRem = (uint64_t)(startPageCount - (count_t)startRec);
+        uint64_t endPart = (uint64_t)(endRec + 1);
+        uint64_t midRecs = 0;
+        uint64_t midPages = (uint64_t)(endPage - startPage - 1U);
+        if (midPages > 0U) {
+            if (!state->hasPartialFlushes) {
+                midRecs = midPages * (uint64_t)state->maxRecordsPerPage;
+            } else {
+                for (id_t p = startPage + 1U; p < endPage; p++) {
+                    if (readPage(state, p % state->numDataPages) != 0) {
+                        return EMBEDDB_ERR_IO;
+                    }
+                    midRecs += EMBEDDB_GET_COUNT(readBuf);
+                }
+            }
+        }
+        total = startRem + midRecs + endPart;
+    }
+
+    if (outCount != NULL) {
+        *outCount = total;
+    }
+    if (outFirstKey != NULL) {
+        memcpy(outFirstKey, firstKeyTmp, state->keySize);
+    }
+    if (outLastKey != NULL) {
+        memcpy(outLastKey, lastKeyTmp, state->keySize);
+    }
+    return EMBEDDB_OK;
+}
+
+static int8_t skip_with_data_filter(embedDBState* state, embedDBIterator* it, uint64_t skipCount,
+                                    uint8_t isReverse, uint64_t* outSkipped) {
+    uint64_t skipped = 0;
+    while (skipped < skipCount) {
+        if (isReverse != 0U) {
+            if (it->reverseDone != 0U) {
+                break;
+            }
+            int isWb = (it->nextDataPage == state->nextDataPageId) ? 1 : 0;
+            if (isWb == 0) {
+                if (it->nextDataPage < state->minDataPageId || it->nextDataPage >= state->nextDataPageId ||
+                    readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                    it->reverseDone = 1;
+                    break;
+                }
+            }
+            int8_t* buf = (isWb == 0)
+                              ? ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize)
+                              : ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize);
+            count_t pageCount = EMBEDDB_GET_COUNT(buf);
+            if (pageCount == 0U) {
+                if (it->nextDataPage == 0U || it->nextDataPage <= state->minDataPageId) {
+                    it->reverseDone = 1;
+                    break;
+                }
+                it->nextDataPage--;
+                it->nextDataRec = UINT16_MAX;
+                continue;
+            }
+            if (it->nextDataRec >= pageCount) {
+                it->nextDataRec = (uint16_t)(pageCount - 1U);
+            }
+            uint16_t idx = it->nextDataRec;
+            void* keyPtr = buf + state->headerSize + (size_t)idx * state->recordSize;
+            void* dataPtr = (int8_t*)keyPtr + state->keySize;
+
+            if (it->minKey != NULL && state->compareKey(keyPtr, it->minKey) < 0) {
+                it->reverseDone = 1;
+                break;
+            }
+            bool matched = true;
+            if (it->maxKey != NULL && state->compareKey(keyPtr, it->maxKey) > 0) {
+                matched = false;
+            } else if (it->minData != NULL && state->compareData(dataPtr, it->minData) < 0) {
+                matched = false;
+            } else if (it->maxData != NULL && state->compareData(dataPtr, it->maxData) > 0) {
+                matched = false;
+            }
+
+            if (idx > 0U) {
+                it->nextDataRec = (uint16_t)(idx - 1U);
+            } else if (it->nextDataPage == 0U || it->nextDataPage <= state->minDataPageId) {
+                it->reverseDone = 1;
+            } else {
+                it->nextDataPage--;
+                it->nextDataRec = UINT16_MAX;
+            }
+
+            if (matched) {
+                skipped++;
+            }
+        } else {
+            if (it->nextDataPage > state->nextDataPageId) {
+                break;
+            }
+            int isWb = (it->nextDataPage == state->nextDataPageId) ? 1 : 0;
+            if (isWb == 0 && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                break;
+            }
+            int8_t* buf = (isWb == 0)
+                              ? ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize)
+                              : ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize);
+            count_t pageCount = EMBEDDB_GET_COUNT(buf);
+            if (it->nextDataRec >= pageCount) {
+                it->nextDataPage++;
+                it->nextDataRec = 0;
+                continue;
+            }
+            uint16_t idx = it->nextDataRec++;
+            void* keyPtr = buf + state->headerSize + (size_t)idx * state->recordSize;
+            void* dataPtr = (int8_t*)keyPtr + state->keySize;
+
+            if (it->maxKey != NULL && state->compareKey(keyPtr, it->maxKey) > 0) {
+                it->nextDataPage = state->nextDataPageId + 1U;
+                break;
+            }
+            bool matched = true;
+            if (it->minKey != NULL && state->compareKey(keyPtr, it->minKey) < 0) {
+                matched = false;
+            } else if (it->minData != NULL && state->compareData(dataPtr, it->minData) < 0) {
+                matched = false;
+            } else if (it->maxData != NULL && state->compareData(dataPtr, it->maxData) > 0) {
+                matched = false;
+            }
+            if (matched) {
+                skipped++;
+            }
+        }
+    }
+    if (outSkipped != NULL) {
+        *outSkipped = skipped;
+    }
+    return EMBEDDB_OK;
+}
+
+int8_t embedDBIteratorSkip(embedDBState* state, embedDBIterator* it, uint64_t skipCount,
+                           uint8_t isReverse, uint64_t* outSkipped) {
+    if (outSkipped != NULL) {
+        *outSkipped = 0;
+    }
+    if (state == NULL || it == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    if (skipCount == 0U) {
+        return EMBEDDB_OK;
+    }
+
+    if (it->minData != NULL || it->maxData != NULL) {
+        return skip_with_data_filter(state, it, skipCount, isReverse, outSkipped);
+    }
+
+    void* writeBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+    void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+    uint64_t skipped = 0;
+
+    if (isReverse == 0U) {
+        /* Determine upper page bound once so interior pages can be jumped in O(1) */
+        id_t maxValidPage = state->nextDataPageId;
+        if (it->maxKey != NULL) {
+            count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+            if (!(wbCount > 0U && state->compareKey(embedDBGetMinKey(state, writeBuf), it->maxKey) <= 0)) {
+                id_t lastDisk = find_last_disk_page_le(state, it->maxKey);
+                if (lastDisk == EMBEDDB_INVALID_PAGE_ID) {
+                    it->nextDataPage = state->nextDataPageId + 1U;
+                    return EMBEDDB_OK;
+                }
+                maxValidPage = lastDisk;
+            }
+        }
+
+        /* Advance past any pages completely < minKey without counting them */
+        if (it->minKey != NULL) {
+            while (it->nextDataPage <= maxValidPage) {
+                bool isWb = (it->nextDataPage == state->nextDataPageId);
+                void* buf = isWb ? writeBuf : readBuf;
+                if (!isWb && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                    it->nextDataPage = state->nextDataPageId + 1U;
+                    return EMBEDDB_OK;
+                }
+                count_t pc = EMBEDDB_GET_COUNT(buf);
+                if (pc == 0U || state->compareKey(embedDBGetMaxKey(state, buf), it->minKey) < 0) {
+                    it->nextDataPage++;
+                    it->nextDataRec = 0;
+                    continue;
+                }
+                int32_t firstGe = find_first_rec_ge_in_page(state, buf, it->minKey);
+                if (firstGe < 0) {
+                    it->nextDataPage++;
+                    it->nextDataRec = 0;
+                    continue;
+                }
+                if ((uint16_t)firstGe > it->nextDataRec) {
+                    it->nextDataRec = (uint16_t)firstGe;
+                }
+                break;
+            }
+        }
+
+        while (skipped < skipCount && it->nextDataPage <= maxValidPage) {
+            bool isWb = (it->nextDataPage == state->nextDataPageId);
+
+            /* O(1) multi-page jump across full interior pages strictly before maxValidPage */
+            if (!isWb && it->nextDataRec == 0U && !state->hasPartialFlushes && it->nextDataPage < maxValidPage) {
+                id_t fullLimit = (maxValidPage < state->nextDataPageId) ? maxValidPage : (state->nextDataPageId - 1U);
+                if (it->nextDataPage < fullLimit) {
+                    uint64_t availPages = (uint64_t)(fullLimit - it->nextDataPage);
+                    uint64_t wantPages = (skipCount - skipped) / (uint64_t)state->maxRecordsPerPage;
+                    uint64_t jump = EMBEDDB_MIN(availPages, wantPages);
+                    if (jump > 0U) {
+                        it->nextDataPage += (id_t)jump;
+                        skipped += jump * (uint64_t)state->maxRecordsPerPage;
+                        continue;
+                    }
+                }
+            }
+
+            void* buf = isWb ? writeBuf : readBuf;
+            if (!isWb && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                break;
+            }
+            count_t pc = EMBEDDB_GET_COUNT(buf);
+            if (pc == 0U || it->nextDataRec >= pc) {
+                it->nextDataPage++;
+                it->nextDataRec = 0;
+                continue;
+            }
+
+            int32_t lastValid = (int32_t)pc - 1;
+            if (it->maxKey != NULL && it->nextDataPage == maxValidPage) {
+                lastValid = find_last_rec_le_in_page(state, buf, it->maxKey);
+                if (lastValid < (int32_t)it->nextDataRec) {
+                    it->nextDataPage = state->nextDataPageId + 1U;
+                    break;
+                }
+            }
+
+            uint64_t avail = (uint64_t)(lastValid - (int32_t)it->nextDataRec + 1);
+            if (skipped + avail <= skipCount) {
+                skipped += avail;
+                if (lastValid < (int32_t)pc - 1) {
+                    it->nextDataPage = state->nextDataPageId + 1U;
+                    break;
+                }
+                it->nextDataPage++;
+                it->nextDataRec = 0;
+            } else {
+                uint64_t rem = skipCount - skipped;
+                it->nextDataRec = (uint16_t)(it->nextDataRec + rem);
+                skipped = skipCount;
+                break;
+            }
+        }
+    } else {
+        if (it->reverseDone != 0U) {
+            return EMBEDDB_OK;
+        }
+
+        /* Determine lower page bound once so interior pages can be jumped in O(1) */
+        id_t minValidPage = state->minDataPageId;
+        if (it->minKey != NULL) {
+            id_t firstDisk = find_first_disk_page_ge(state, it->minKey);
+            if (firstDisk != EMBEDDB_INVALID_PAGE_ID) {
+                minValidPage = firstDisk;
+            } else {
+                count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+                if (wbCount > 0U && state->compareKey(embedDBGetMaxKey(state, writeBuf), it->minKey) >= 0) {
+                    minValidPage = state->nextDataPageId;
+                } else {
+                    it->reverseDone = 1;
+                    return EMBEDDB_OK;
+                }
+            }
+        }
+
+        while (skipped < skipCount && it->reverseDone == 0U) {
+            bool isWb = (it->nextDataPage == state->nextDataPageId);
+            if (!isWb && (it->nextDataPage < minValidPage || it->nextDataPage >= state->nextDataPageId)) {
+                it->reverseDone = 1;
+                break;
+            }
+
+            /* O(1) multi-page backward jump across full interior disk pages strictly above minValidPage */
+            if (!isWb && it->nextDataRec == UINT16_MAX && !state->hasPartialFlushes &&
+                it->nextDataPage > minValidPage && it->nextDataPage < state->nextDataPageId - 1U) {
+                uint64_t availPages = (uint64_t)(it->nextDataPage - minValidPage);
+                uint64_t wantPages = (skipCount - skipped) / (uint64_t)state->maxRecordsPerPage;
+                uint64_t jump = EMBEDDB_MIN(availPages, wantPages);
+                if (jump > 0U) {
+                    it->nextDataPage -= (id_t)jump;
+                    skipped += jump * (uint64_t)state->maxRecordsPerPage;
+                    continue;
+                }
+            }
+
+            void* buf = isWb ? writeBuf : readBuf;
+            if (!isWb && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                it->reverseDone = 1;
+                break;
+            }
+            count_t pc = EMBEDDB_GET_COUNT(buf);
+            if (pc == 0U) {
+                if (it->nextDataPage == 0U || it->nextDataPage <= minValidPage) {
+                    it->reverseDone = 1;
+                    break;
+                }
+                it->nextDataPage--;
+                it->nextDataRec = UINT16_MAX;
+                continue;
+            }
+
+            uint16_t curRec = (it->nextDataRec >= pc) ? (uint16_t)(pc - 1U) : it->nextDataRec;
+            int32_t firstValid = 0;
+            if (it->minKey != NULL && it->nextDataPage == minValidPage) {
+                firstValid = find_first_rec_ge_in_page(state, buf, it->minKey);
+                if (firstValid < 0 || firstValid > (int32_t)curRec) {
+                    it->reverseDone = 1;
+                    break;
+                }
+            }
+
+            uint64_t avail = (uint64_t)((int32_t)curRec - firstValid + 1);
+            if (skipped + avail <= skipCount) {
+                skipped += avail;
+                if (firstValid > 0 || it->nextDataPage == 0U || it->nextDataPage <= minValidPage) {
+                    it->reverseDone = 1;
+                    break;
+                }
+                it->nextDataPage--;
+                it->nextDataRec = UINT16_MAX;
+            } else {
+                uint64_t rem = skipCount - skipped;
+                it->nextDataRec = (uint16_t)(curRec - rem);
+                skipped = skipCount;
+                break;
+            }
+        }
+    }
+
+    if (outSkipped != NULL) {
+        *outSkipped = skipped;
+    }
+    return EMBEDDB_OK;
+}
+
+int8_t embedDBCopyFiltered(embedDBState* src, embedDBState* dst, embedDBFilterFn predicate,
+                           void* userCtx, uint64_t* outKept, uint64_t* outDropped) {
+    if (outKept != NULL) {
+        *outKept = 0;
+    }
+    if (outDropped != NULL) {
+        *outDropped = 0;
+    }
+    if (src == NULL || dst == NULL || src->buffer == NULL || dst->buffer == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    if (src == dst || src->keySize != dst->keySize || src->dataSize != dst->dataSize) {
+        return EMBEDDB_ERR_INVALID_ARG;
+    }
+
+    uint64_t kept = 0;
+    uint64_t dropped = 0;
+    int8_t* readBuf = (int8_t*)src->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * src->pageSize;
+    int8_t* writeBuf = (int8_t*)src->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * src->pageSize;
+
+    /* 1. Committed disk pages in ascending logical order */
+    for (id_t p = src->minDataPageId; p < src->nextDataPageId; p++) {
+        if (readPage(src, p % src->numDataPages) != 0) {
+            return EMBEDDB_ERR_IO;
+        }
+        count_t pc = EMBEDDB_GET_COUNT(readBuf);
+        for (count_t r = 0; r < pc; r++) {
+            void* keyPtr = readBuf + src->headerSize + (size_t)r * src->recordSize;
+            void* dataPtr = (int8_t*)keyPtr + src->keySize;
+            if (predicate == NULL || predicate(keyPtr, dataPtr, userCtx) != 0) {
+                int8_t putRes = embedDBPut(dst, keyPtr, dataPtr);
+                if (putRes != EMBEDDB_OK) {
+                    return putRes;
+                }
+                kept++;
+            } else {
+                dropped++;
+            }
+        }
+    }
+
+    /* 2. Unflushed write buffer records */
+    count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+    for (count_t r = 0; r < wbCount; r++) {
+        void* keyPtr = writeBuf + src->headerSize + (size_t)r * src->recordSize;
+        void* dataPtr = (int8_t*)keyPtr + src->keySize;
+        if (predicate == NULL || predicate(keyPtr, dataPtr, userCtx) != 0) {
+            int8_t putRes = embedDBPut(dst, keyPtr, dataPtr);
+            if (putRes != EMBEDDB_OK) {
+                return putRes;
+            }
+            kept++;
+        } else {
+            dropped++;
+        }
+    }
+
+    if (outKept != NULL) {
+        *outKept = kept;
+    }
+    if (outDropped != NULL) {
+        *outDropped = dropped;
+    }
     return EMBEDDB_OK;
 }
 
