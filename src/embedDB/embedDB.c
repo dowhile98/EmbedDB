@@ -35,14 +35,17 @@
 
 #include "embedDB.h"
 
-#include <math.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef EMBEDDB_NO_STDIO
 #include <stdio.h>
+#endif
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
 #include <stdlib.h>
+#endif
 #include <string.h>
-#include <time.h>
 
 #ifndef EMBEDDB_DISABLE_ACTIVE_RULES
 #include "query-interface/activeRules.h"
@@ -174,10 +177,14 @@ void readToWriteBuf(embedDBState *state);
 void readToWriteBufVar(embedDBState *state);
 
 void printBitmap(char *bm) {
+#ifndef EMBEDDB_NO_STDIO
     for (int8_t i = 0; i <= 7; i++) {
         printf(" " BYTE_TO_BINARY_PATTERN "", BYTE_TO_BINARY(*(bm + i)));
     }
     printf("\n");
+#else
+    (void)bm;
+#endif
 }
 
 /**
@@ -193,29 +200,15 @@ int8_t bitmapOverlap(const uint8_t *bm1, const uint8_t *bm2, uint16_t size) {
 }
 
 void initBufferPage(embedDBState *state, int pageNum) {
-    /* Initialize page */
-    uint16_t i = 0;
-    void *buf = (char *)state->buffer + pageNum * state->pageSize;
+    /* Initialize page with fast memset */
+    void *buf = (char *)state->buffer + (size_t)pageNum * (size_t)state->pageSize;
+    memset(buf, 0, state->pageSize);
 
-    for (i = 0; i < state->pageSize; i++) {
-        ((int8_t *)buf)[i] = 0;
-    }
-
-    if (pageNum != EMBEDDB_VAR_WRITE_BUFFER(state->parameters)) {
-        /* Initialize header key min. Max and sum is already set to zero by the
-         * for-loop above */
-        void *min = EMBEDDB_GET_MIN_KEY(buf, state);
-        /* Initialize min to all 1s */
-        for (i = 0; i < state->keySize; i++) {
-            ((int8_t *)min)[i] = 1;
-        }
-
-        /* Initialize data min. */
-        min = EMBEDDB_GET_MIN_DATA(buf, state);
-        /* Initialize min to all 1s */
-        for (i = 0; i < state->dataSize; i++) {
-            ((int8_t *)min)[i] = 1;
-        }
+    if (pageNum != EMBEDDB_VAR_WRITE_BUFFER(state->parameters) &&
+        EMBEDDB_USING_MAX_MIN(state->parameters)) {
+        /* Initialize header min key and min data fields */
+        memset(EMBEDDB_GET_MIN_KEY(buf, state), 1, state->keySize);
+        memset(EMBEDDB_GET_MIN_DATA(buf, state), 1, state->dataSize);
     }
 }
 
@@ -368,7 +361,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 
     if (state->numDataPages < (EMBEDDB_USING_INDEX(state->parameters) * 2 + 2) * state->eraseSizeInPages) {
 #ifdef PRINT_ERRORS
-        printf("ERROR: Number of pages allocated must be at least twice erase block size for embedDB and four times when using indexing. Memory pages: %d\n", state->numDataPages);
+        printf("ERROR: Number of pages allocated must be at least twice erase block size for embedDB and four times when using indexing. Memory pages: %" PRIu32 "\n", state->numDataPages);
 #endif
         return -1;
     }
@@ -926,7 +919,7 @@ int8_t embedDBInitIndexFromFile(embedDBState *state) {
     int8_t moreToRead = !(readIndexPage(state, physicalIndexPageId));
 
     bool haveWrappedInMemory = false;
-    int count = 0;
+    id_t count = 0;
     void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_INDEX_READ_BUFFER;
 
     while (moreToRead && count < state->numIndexPages) {
@@ -1126,11 +1119,19 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
  * @param   state   embedDB state structure
  */
 void embedDBPrintInit(embedDBState *state) {
+#ifndef EMBEDDB_NO_STDIO
     printf("EmbedDB State Initialization Stats:\n");
-    printf("Buffer size: %d  Page size: %d\n", state->bufferSizeInBlocks, state->pageSize);
-    printf("Key size: %d Data size: %d %sRecord size: %d\n", state->keySize, state->dataSize, EMBEDDB_USING_VDATA(state->parameters) ? "Variable data pointer size: 4 " : "", state->recordSize);
-    printf("Use index: %d  Max/min: %d Sum: %d Bmap: %d\n", EMBEDDB_USING_INDEX(state->parameters), EMBEDDB_USING_MAX_MIN(state->parameters), EMBEDDB_USING_SUM(state->parameters), EMBEDDB_USING_BMAP(state->parameters));
-    printf("Header size: %d  Records per page: %d\n", state->headerSize, state->maxRecordsPerPage);
+    printf("Buffer size: %d  Page size: %u\n", (int)state->bufferSizeInBlocks, (unsigned)state->pageSize);
+    printf("Key size: %u Data size: %u %sRecord size: %u\n", (unsigned)state->keySize, (unsigned)state->dataSize,
+           EMBEDDB_USING_VDATA(state->parameters) ? "Variable data pointer size: 4 " : "", (unsigned)state->recordSize);
+    printf("Use index: %d  Max/min: %d Sum: %d Bmap: %d CRC: %d\n",
+           EMBEDDB_USING_INDEX(state->parameters), EMBEDDB_USING_MAX_MIN(state->parameters),
+           EMBEDDB_USING_SUM(state->parameters), EMBEDDB_USING_BMAP(state->parameters),
+           EMBEDDB_USING_CRC(state->parameters));
+    printf("Header size: %u  Records per page: %u\n", (unsigned)state->headerSize, (unsigned)state->maxRecordsPerPage);
+#else
+    (void)state;
+#endif
 }
 
 /**
@@ -1495,7 +1496,8 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
      * data here and if the data page will be written in embedDBGet
      */
     void *buf = (int8_t *)state->buffer + state->pageSize * (EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
-    if (state->currentVarLoc % state->pageSize > state->pageSize - 4 || (!(EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) && EMBEDDB_GET_COUNT(state->buffer) >= state->maxRecordsPerPage)) {
+    if (state->currentVarLoc % state->pageSize > (uint32_t)(state->pageSize - 4U) ||
+        (!(EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) && EMBEDDB_GET_COUNT(state->buffer) >= state->maxRecordsPerPage)) {
         writeVariablePage(state, buf);
         initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
         // Move data writing location to the beginning of the next page, leaving the room for the header
@@ -1638,27 +1640,25 @@ id_t embedDBSearchNode(embedDBState *state, void *buffer, void *key, int8_t rang
  * @return	Return 0 if success. Non-zero value if error.
  */
 int8_t linearSearch(embedDBState *state, void *buf, void *key, int32_t pageId, int32_t low, int32_t high) {
-    int32_t pageError = 0;
     int32_t physPageId;
     while (1) {
-        /* Move logical page number to physical page id based on location of first data page */
-        physPageId = pageId % state->numDataPages;
-
-        if (pageId > high || pageId < low || low > high || pageId < state->minDataPageId || pageId >= state->nextDataPageId) {
+        if (pageId < 0 || pageId > high || pageId < low || low > high ||
+            (id_t)pageId < state->minDataPageId || (id_t)pageId >= state->nextDataPageId) {
             return -1;
         }
 
+        /* Move logical page number to physical page id based on location of first data page */
+        physPageId = (int32_t)((id_t)pageId % state->numDataPages);
+
         /* Read page into buffer. If 0 not returned, there was an error */
-        if (readPage(state, physPageId) != 0) {
+        if (readPage(state, (id_t)physPageId) != 0) {
             return -1;
         }
 
         if (state->compareKey(key, embedDBGetMinKey(state, buf)) < 0) { /* Key is less than smallest record in block. */
             high = --pageId;
-            pageError++;
         } else if (state->compareKey(key, embedDBGetMaxKey(state, buf)) > 0) { /* Key is larger than largest record in block. */
             low = ++pageId;
-            pageError++;
         } else {
             /* Found correct block */
             return 0;
@@ -1972,7 +1972,7 @@ int8_t embedDBFlushVar(embedDBState *state) {
 
     // only flush variable buffer
     id_t writeResult = writeVariablePage(state, (int8_t *)state->buffer + EMBEDDB_VAR_WRITE_BUFFER(state->parameters) * state->pageSize);
-    if (writeResult == -1) {
+    if (writeResult == EMBEDDB_INVALID_PAGE_ID) {
 #ifdef PRINT_ERRORS
         printf("Failed to write variable data page during embedDBFlushVar.");
 #endif
@@ -2103,7 +2103,7 @@ int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *da
 
                 if (readIndexPage(state, indexPage % state->numIndexPages) != 0) {
 #ifdef PRINT_ERRORS
-                    printf("ERROR: Failed to read index page %i (%i)\n", indexPage, indexPage % state->numIndexPages);
+                    printf("ERROR: Failed to read index page %" PRIu32 " (%" PRIu32 ")\n", indexPage, indexPage % state->numIndexPages);
 #endif
                     return 0;
                 }
@@ -2122,7 +2122,7 @@ int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *da
 
         if (searchWriteBuf == 0 && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
 #ifdef PRINT_ERRORS
-            printf("ERROR: Failed to read data page %i (%i)\n", it->nextDataPage, it->nextDataPage % state->numDataPages);
+            printf("ERROR: Failed to read data page %" PRIu32 " (%" PRIu32 ")\n", it->nextDataPage, it->nextDataPage % state->numDataPages);
 #endif
             return 0;
         }
@@ -2289,7 +2289,7 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
     uint32_t pageNum = (stream->fileOffset / state->pageSize) % state->numVarPages;
     if (readVariablePage(state, pageNum) != 0) {
 #ifdef PRINT_ERRORS
-        printf("ERROR: Couldn't read variable data page %d\n", pageNum);
+        printf("ERROR: Couldn't read variable data page %" PRIu32 "\n", pageNum);
 #endif
         return 0;
     }
@@ -2298,8 +2298,9 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
     void *varDataBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
     uint32_t amtRead = 0;
     while (amtRead < length && stream->bytesRead < stream->totalBytes) {
-        uint16_t pageOffset = stream->fileOffset % state->pageSize;
-        uint32_t amtToRead = EMBEDDB_MIN(stream->totalBytes - stream->bytesRead, EMBEDDB_MIN(state->pageSize - pageOffset, length - amtRead));
+        uint16_t pageOffset = (uint16_t)(stream->fileOffset % state->pageSize);
+        uint32_t pageRem = (uint32_t)(state->pageSize - pageOffset);
+        uint32_t amtToRead = EMBEDDB_MIN(stream->totalBytes - stream->bytesRead, EMBEDDB_MIN(pageRem, length - amtRead));
         memcpy((int8_t *)buffer + amtRead, (int8_t *)varDataBuf + pageOffset, amtToRead);
         amtRead += amtToRead;
         stream->bytesRead += amtToRead;
@@ -2310,7 +2311,7 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
             pageNum = (pageNum + 1) % state->numVarPages;
             if (readVariablePage(state, pageNum) != 0) {
 #ifdef PRINT_ERRORS
-                printf("ERROR: Couldn't read variable data page %d\n", pageNum);
+                printf("ERROR: Couldn't read variable data page %" PRIu32 "\n", pageNum);
 #endif
                 return 0;
             }
@@ -2327,16 +2328,20 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
  * @param	state	embedDB state structure
  */
 void embedDBPrintStats(embedDBState *state) {
-    printf("Num reads: %d\n", state->numReads);
-    printf("Buffer hits: %d\n", state->bufferHits);
-    printf("Num writes: %d\n", state->numWrites);
-    printf("Num index reads: %d\n", state->numIdxReads);
-    printf("Num index writes: %d\n", state->numIdxWrites);
-    printf("Max Error: %d\n", state->maxError);
+#ifndef EMBEDDB_NO_STDIO
+    printf("Num reads: %" PRIu32 "\n", state->numReads);
+    printf("Buffer hits: %" PRIu32 "\n", state->bufferHits);
+    printf("Num writes: %" PRIu32 "\n", state->numWrites);
+    printf("Num index reads: %" PRIu32 "\n", state->numIdxReads);
+    printf("Num index writes: %" PRIu32 "\n", state->numIdxWrites);
+    printf("Max Error: %" PRId32 "\n", state->maxError);
 
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         splinePrint(state->spl);
     }
+#else
+    (void)state;
+#endif
 }
 
 /**
@@ -2363,7 +2368,7 @@ id_t writePage(embedDBState *state, void *buffer) {
         int8_t eraseResult = state->fileInterface->erase(physicalPageNum, physicalPageNum + state->eraseSizeInPages, state->pageSize, state->dataFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase data page: %i (%i)\n", pageNum, physicalPageNum);
+            printf("Failed to erase data page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNum);
 #endif
             return EMBEDDB_INVALID_PAGE_ID;
         }
@@ -2389,7 +2394,7 @@ id_t writePage(embedDBState *state, void *buffer) {
     int32_t val = state->fileInterface->write(buffer, physicalPageNum, state->pageSize, state->dataFile);
     if (val == 0) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write data page: %i (%i)\n", pageNum, physicalPageNum);
+        printf("Failed to write data page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNum);
 #endif
         return EMBEDDB_INVALID_PAGE_ID;
     }
@@ -2436,7 +2441,7 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
         int8_t eraseSuccess = state->fileInterface->erase(eraseStartingPage, eraseEndingPage, state->pageSize, state->dataFile);
         if (!eraseSuccess) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase block starting at physical page %i in the data file.", state->nextRLCPhysicalPageLocation);
+            printf("Failed to erase block starting at physical page %" PRIu32 " in the data file.", state->nextRLCPhysicalPageLocation);
 #endif
             return -2;
         }
@@ -2452,7 +2457,7 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
     int8_t writeSuccess = state->fileInterface->write(buffer, targetPhys, state->pageSize, state->dataFile);
     if (!writeSuccess) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write temporary page for record-level-consistency: Logical Page Number %i - Physical Page (%i)\n", state->nextDataPageId, targetPhys);
+        printf("Failed to write temporary page for record-level-consistency: Logical Page Number %" PRIu32 " - Physical Page (%" PRIu32 ")\n", state->nextDataPageId, targetPhys);
 #endif
         return -1;
     }
@@ -2511,7 +2516,7 @@ id_t writeIndexPage(embedDBState *state, void *buffer) {
         int8_t eraseResult = state->fileInterface->erase(physicalPageNumber, physicalPageNumber + state->eraseSizeInPages, state->pageSize, state->indexFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase index page: %i (%i)\n", pageNum, physicalPageNumber);
+            printf("Failed to erase index page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNumber);
 #endif
             return EMBEDDB_INVALID_PAGE_ID;
         }
@@ -2524,7 +2529,7 @@ id_t writeIndexPage(embedDBState *state, void *buffer) {
     int32_t val = state->fileInterface->write(buffer, physicalPageNumber, state->pageSize, state->indexFile);
     if (val == 0) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write index page: %i (%i)\n", pageNum, physicalPageNumber);
+        printf("Failed to write index page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNumber);
 #endif
         return EMBEDDB_INVALID_PAGE_ID;
     }
@@ -2556,7 +2561,7 @@ id_t writeVariablePage(embedDBState *state, void *buffer) {
         int8_t eraseResult = state->fileInterface->erase(physicalPageId, physicalPageId + state->eraseSizeInPages, state->pageSize, state->varFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase variable page: %i (%i)\n", state->nextVarPageId, physicalPageId);
+            printf("Failed to erase variable page: %" PRIu32 " (%" PRIu32 ")\n", state->nextVarPageId, physicalPageId);
 #endif
             return EMBEDDB_INVALID_PAGE_ID;
         }
@@ -2582,7 +2587,7 @@ id_t writeVariablePage(embedDBState *state, void *buffer) {
     uint32_t val = state->fileInterface->write(buffer, physicalPageId, state->pageSize, state->varFile);
     if (val == 0) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write vardata page: %i\n", state->nextVarPageId);
+        printf("Failed to write vardata page: %" PRIu32 "\n", state->nextVarPageId);
 #endif
         return EMBEDDB_INVALID_PAGE_ID;
     }

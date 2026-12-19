@@ -143,7 +143,7 @@ class TestDirectedGraph(unittest.TestCase):
         """
 
         expected_results = {
-            "#include <assert.h>",
+            "#include <inttypes.h>",
             "#include <math.h>",
             "#include <stdbool.h>",
             "#include <stddef.h>",

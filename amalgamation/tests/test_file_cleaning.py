@@ -141,7 +141,7 @@ class TestRead(unittest.TestCase):
 
         expected_result = {
             '#include "embedDB.h"',
-            "#include <math.h>",
+            "#include <inttypes.h>",
             '#include "serial_c_iface.h"',
             "#include <stdbool.h>",
             "#include <stddef.h>",
@@ -149,7 +149,6 @@ class TestRead(unittest.TestCase):
             "#include <stdio.h>",
             "#include <stdlib.h>",
             "#include <string.h>",
-            "#include <time.h>",
             '#include "query-interface/activeRules.h"',
         }
 
@@ -229,14 +228,13 @@ class TestRead(unittest.TestCase):
         self.assertEqual(expected_internal_header_files, result)
 
         expected_external_header_files = {
-            "#include <math.h>",
+            "#include <inttypes.h>",
             "#include <stdbool.h>",
             "#include <stdint.h>",
             "#include <stddef.h>",
             "#include <stdio.h>",
             "#include <stdlib.h>",
             "#include <string.h>",
-            "#include <time.h>",
         }
 
         self.assertEqual(expected_external_header_files, total)

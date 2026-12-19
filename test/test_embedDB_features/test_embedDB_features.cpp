@@ -14,7 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef DIST
+#include "embedDB.h"
+#else
 #include "embedDB/embedDB.h"
+#endif
 #include "unity.h"
 
 /* ===== In-Memory Storage with Byte-Level Corruption Injection ===== */
@@ -148,10 +152,17 @@ static void bump_free(void *ctx, void *ptr) {
     a->freeCalls++;
 }
 
+static BumpAlloc s_defaultBump;
+static embedDBAllocator s_defaultAlloc = {bump_alloc, bump_free, &s_defaultBump};
+
 static void initSimpleState(embedDBState *state, MemStore *store, embedDBFileInterface *iface,
                             void *buf, uint32_t bufBytes, uint32_t numPages, uint16_t pageSize,
                             uint16_t dataSize, int16_t params, const embedDBAllocator *alloc) {
     memset(state, 0, sizeof(*state));
+    if (alloc == NULL) {
+        memset(&s_defaultBump, 0, sizeof(s_defaultBump));
+        alloc = &s_defaultAlloc;
+    }
     state->dataFile = store;
     state->fileInterface = iface;
     state->numDataPages = numPages;
@@ -471,6 +482,102 @@ void test_e10_crc32_detects_bitflip_and_recovers_rlc_torn_write(void) {
     memStoreFree(&store);
 }
 
+/* ===== E-11 & E-15 & E-13: Zero-read Put, Monotonic Key Helper, Large Data No-Overflow ===== */
+
+void test_e11_put_across_pages_performs_zero_disk_reads(void) {
+    MemStore store;
+    memStoreInit(&store, 32, 512);
+    embedDBFileInterface iface = makeStoreIface();
+    uint8_t buf[2 * 512];
+
+    BumpAlloc bump;
+    memset(&bump, 0, sizeof(bump));
+    embedDBAllocator alloc = {bump_alloc, bump_free, &bump};
+
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, buf, sizeof(buf), 32, 512, 120, EMBEDDB_RESET_DATA, &alloc);
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+    store.readCount = 0;
+
+    uint8_t payload[120];
+    memset(payload, 0x33, sizeof(payload));
+    /* Insert 40 records = 10 full pages -> previously triggered 9 disk reads for previousKey! */
+    for (uint32_t k = 1; k <= 40; k++) {
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, store.readCount);
+
+    /* Out-of-order key still rejected with 0 disk reads */
+    uint32_t dupK = 40;
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_ERR_ORDER, embedDBPut(&state, &dupK, payload));
+    TEST_ASSERT_EQUAL_UINT32(0, store.readCount);
+
+    embedDBClose(&state);
+    memStoreFree(&store);
+}
+
+void test_e15_monotonic_key_helper_burst_and_clock_rollback(void) {
+    uint64_t k1 = embedDBMakeMonotonicKey(1765000000ULL, 16, 0, false);
+    TEST_ASSERT_EQUAL_UINT64(1765000000ULL << 16, k1);
+
+    /* Same-second burst */
+    uint64_t k2 = embedDBMakeMonotonicKey(1765000000ULL, 16, k1, true);
+    TEST_ASSERT_EQUAL_UINT64(k1 + 1ULL, k2);
+    uint64_t k3 = embedDBMakeMonotonicKey(1765000000ULL, 16, k2, true);
+    TEST_ASSERT_EQUAL_UINT64(k2 + 1ULL, k3);
+
+    /* Clock rollback (e.g. NTP adjusts clock backwards by 60 s) -> still strictly increasing! */
+    uint64_t k4 = embedDBMakeMonotonicKey(1764999940ULL, 16, k3, true);
+    TEST_ASSERT_EQUAL_UINT64(k3 + 1ULL, k4);
+
+    /* Clock moves forward to next second -> jumps cleanly to new shifted timestamp */
+    uint64_t k5 = embedDBMakeMonotonicKey(1765000001ULL, 16, k4, true);
+    TEST_ASSERT_EQUAL_UINT64(1765000001ULL << 16, k5);
+}
+
+void test_e13_large_record_nearly_full_page_no_init_overflow(void) {
+    MemStore store;
+    memStoreInit(&store, 8, 512);
+    embedDBFileInterface iface = makeStoreIface();
+
+    /* Guard canary right after 2-page buffer to catch any OOB write in initBufferPage */
+    uint8_t guardedBuf[2 * 512 + 32];
+    memset(guardedBuf + 2 * 512, 0xAA, 32);
+
+    BumpAlloc bump;
+    memset(&bump, 0, sizeof(bump));
+    embedDBAllocator alloc = {bump_alloc, bump_free, &bump};
+
+    embedDBState state;
+    initSimpleState(&state, &store, &iface, guardedBuf, 2 * 512, 8, 512, 498, EMBEDDB_RESET_DATA, &alloc);
+    /* headerSize=6, recordSize=4+498=502 => 1 record/page */
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
+    TEST_ASSERT_EQUAL_UINT16(1, state.maxRecordsPerPage);
+
+    uint8_t payload[498];
+    uint8_t out[498];
+    for (uint32_t k = 1; k <= 5; k++) {
+        memset(payload, (int)(k + 0x20), sizeof(payload));
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBPut(&state, &k, payload));
+    }
+    TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBFlush(&state));
+
+    for (uint32_t k = 1; k <= 5; k++) {
+        memset(out, 0, sizeof(out));
+        TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBGet(&state, &k, out));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(k + 0x20), out[0]);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(k + 0x20), out[497]);
+    }
+
+    /* Verify canary untouched */
+    for (size_t i = 0; i < 32; i++) {
+        TEST_ASSERT_EQUAL_UINT8(0xAA, guardedBuf[2 * 512 + i]);
+    }
+
+    embedDBClose(&state);
+    memStoreFree(&store);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_e09_metadata_counts_range_stats_and_reset_no_realloc);
@@ -478,5 +585,8 @@ int main(void) {
     RUN_TEST(test_e07_reverse_iterator_after_wrap_around_and_single_record);
     RUN_TEST(test_e08_prune_before_key_frees_blocks_and_recovers);
     RUN_TEST(test_e10_crc32_detects_bitflip_and_recovers_rlc_torn_write);
+    RUN_TEST(test_e11_put_across_pages_performs_zero_disk_reads);
+    RUN_TEST(test_e15_monotonic_key_helper_burst_and_clock_rollback);
+    RUN_TEST(test_e13_large_record_nearly_full_page_no_init_overflow);
     return UNITY_END();
 }

@@ -41,7 +41,9 @@ extern "C" {
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef EMBEDDB_NO_STDIO
 #include <stdio.h>
+#endif
 
 /* Define type for keys and location ids. */
 typedef uint32_t id_t;

@@ -73,6 +73,36 @@ Examples:
 - [embedDBVariableDataExample](src/embedDBVariableDataExample.h) - An example file demonstrating the use of records with variable-sized data.
 - [embedDBQueryInterfaceExamples](src/advancedQueryInterfaceExample.h) - An example file demonstrating the included embedDB query library.
 
+## CMake & Embedded MCU Build Options
+
+This fork includes a portable [CMakeLists.txt](CMakeLists.txt) suitable for RTOS/bare-metal MCUs (e.g., STM32H7 + ThreadX) as well as host testing:
+
+| Option | Default | Description |
+| :--- | :---: | :--- |
+| `EMBEDDB_BUILD_QUERY_INTERFACE` | `ON` | Set `OFF` to compile only the core engine + spline (`EMBEDDB_DISABLE_ACTIVE_RULES`). |
+| `EMBEDDB_NO_STDLIB_MALLOC` | `OFF` | Disables all `stdlib` `malloc`/`free` calls; requires injecting `embedDBAllocator`. |
+| `EMBEDDB_NO_STDIO` | `OFF` | Removes `<stdio.h>` / `printf` calls for minimal Flash footprint on MCUs. |
+| `EMBEDDB_PRINT_ERRORS` | `OFF` | Enables `printf` error diagnostics (ignored when `EMBEDDB_NO_STDIO=ON`). |
+| `EMBEDDB_BUILD_TESTS` | `OFF` | Builds core CTest unit suites (`test_embedDB_hardening`, `test_embedDB_features`). |
+
+```bash
+cmake -S . -B build_ctest \
+  -DEMBEDDB_BUILD_QUERY_INTERFACE=OFF \
+  -DEMBEDDB_NO_STDLIB_MALLOC=ON \
+  -DEMBEDDB_NO_STDIO=ON \
+  -DEMBEDDB_BUILD_TESTS=ON
+cmake --build build_ctest
+ctest --test-dir build_ctest --output-on-failure
+```
+
+### Core Embedded Enhancements
+- **Wide record sizes (`uint16_t`):** Supports fixed-size records larger than 127 bytes (up to `pageSize - headerSize`).
+- **Reverse iteration (`DESC`):** `embedDBInitReverseIterator()` and `embedDBPrev()` iterate newest-to-oldest with zero extra RAM.
+- **Native retention pruning:** `embedDBPruneBeforeKey()` erases full blocks older than a cutoff key and cleans spline entries.
+- **In-place lifecycle & O(1) metadata:** `embedDBReset()` (zero reallocations), `embedDBGetRecordCount()`, `embedDBGetLastKey()`, `embedDBGetKeyRange()`, `embedDBGetStats()`, and `embedDBMakeMonotonicKey()`.
+- **Optional per-page CRC-32 integrity:** `EMBEDDB_USE_CRC` detects torn writes and bit-flips (`EMBEDDB_ERR_CORRUPT`), integrating cleanly with Record-Level Consistency (RLC) recovery.
+- **O(log N) recovery & exact 128-bit spline math:** Fast startup for both normal and RLC modes, iterative spline binary search (O(1) stack), and overflow-free 64-bit timestamp keys.
+
 ## Documentation
 
 - [Setup & Usage](docs/usageInfo.md)

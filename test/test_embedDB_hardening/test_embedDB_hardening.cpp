@@ -15,7 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef DIST
+#include "embedDB.h"
+#else
 #include "embedDB/embedDB.h"
+#endif
 #include "unity.h"
 
 /* ===== Deterministic In-Memory Fault-Injecting Storage Interface ===== */
@@ -120,6 +124,36 @@ static void memFileFree(MemFileCtx *ctx) {
     ctx->storage = NULL;
 }
 
+typedef struct {
+    uint8_t pool[4096];
+    size_t used;
+} HardeningBump;
+
+static HardeningBump s_hBump;
+
+static void *h_alloc(void *ctx, size_t size) {
+    HardeningBump *a = (HardeningBump *)ctx;
+    size_t aligned = (size + 7U) & ~7U;
+    if (a->used + aligned > sizeof(a->pool)) {
+        return NULL;
+    }
+    void *ptr = &a->pool[a->used];
+    a->used += aligned;
+    return ptr;
+}
+
+static void h_free(void *ctx, void *ptr) {
+    (void)ctx;
+    (void)ptr;
+}
+
+static embedDBAllocator s_hAlloc = {h_alloc, h_free, &s_hBump};
+
+static const embedDBAllocator *resetTestAlloc(void) {
+    memset(&s_hBump, 0, sizeof(s_hBump));
+    return &s_hAlloc;
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -146,6 +180,7 @@ void test_e01_large_records_over_127_bytes_put_get_and_recover(void) {
     state.dataSize = 152; /* recordSize = 160 > 127 (would overflow int8_t!) */
     state.parameters = EMBEDDB_RESET_DATA;
     state.compareKey = embedDBCompareUInt64;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
     TEST_ASSERT_EQUAL_UINT16(160, state.recordSize);
@@ -178,6 +213,7 @@ void test_e01_large_records_over_127_bytes_put_get_and_recover(void) {
     state2.dataSize = 152;
     state2.parameters = 0;
     state2.compareKey = embedDBCompareUInt64;
+    state2.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state2, 1));
     uint8_t out[152];
@@ -255,6 +291,7 @@ void test_e02_put_io_failure_preserves_state_and_allows_retry(void) {
     state.dataSize = 120; /* recordSize = 124, maxRecordsPerPage = 4 */
     state.parameters = EMBEDDB_RESET_DATA;
     state.compareKey = embedDBCompareUInt32;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
     TEST_ASSERT_EQUAL_UINT16(4, state.maxRecordsPerPage);
@@ -317,6 +354,7 @@ void test_e03_read_cache_invalidated_on_physical_page_overwrite(void) {
     state.dataSize = 120; /* 4 recs/page */
     state.parameters = EMBEDDB_RESET_DATA;
     state.compareKey = embedDBCompareUInt32;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
 
@@ -381,6 +419,7 @@ void test_e04_spline_64bit_large_keys_no_overflow(void) {
     state.dataSize = 8;
     state.parameters = EMBEDDB_RESET_DATA;
     state.compareKey = embedDBCompareUInt64;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 2));
 
@@ -404,7 +443,7 @@ void test_e04_spline_64bit_large_keys_no_overflow(void) {
 
     /* Direct spline test with huge 64-bit deltas (> 2^46) and negative lowerYDiff */
     spline spl;
-    TEST_ASSERT_EQUAL_INT8(0, splineInitWithAllocator(&spl, 16, 4, 8, NULL));
+    TEST_ASSERT_EQUAL_INT8(0, splineInitWithAllocator(&spl, 16, 4, 8, &s_hAlloc));
     for (uint32_t p = 0; p < 50; p++) {
         /* Huge 64-bit linear sequence: slope must stay compressed to 2 points without overflow! */
         uint64_t k = (1ULL << 54) + (uint64_t)p * (1ULL << 46);
@@ -492,6 +531,7 @@ void test_e05_more_than_127_records_per_page_in_write_buffer(void) {
     state.dataSize = 2; /* recordSize = 6 => (2048 - 6)/6 = 340 records/page (> 255!) */
     state.parameters = EMBEDDB_RESET_DATA;
     state.compareKey = embedDBCompareUInt32;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
     TEST_ASSERT_EQUAL_UINT16(340, state.maxRecordsPerPage);
@@ -535,6 +575,7 @@ void test_e06_rlc_recovery_is_logarithmic_and_handles_over_127_recs_per_page(voi
     state.dataSize = 2; /* 169 recs/page (> 127!) */
     state.parameters = EMBEDDB_RESET_DATA | EMBEDDB_RECORD_LEVEL_CONSISTENCY;
     state.compareKey = embedDBCompareUInt32;
+    state.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state, 1));
 
@@ -562,6 +603,7 @@ void test_e06_rlc_recovery_is_logarithmic_and_handles_over_127_recs_per_page(voi
     state2.dataSize = 2;
     state2.parameters = EMBEDDB_RECORD_LEVEL_CONSISTENCY;
     state2.compareKey = embedDBCompareUInt32;
+    state2.allocator = resetTestAlloc();
 
     TEST_ASSERT_EQUAL_INT8(EMBEDDB_OK, embedDBInit(&state2, 1));
     TEST_ASSERT_EQUAL_UINT32(150, state2.nextDataPageId);

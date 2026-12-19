@@ -69,9 +69,62 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  */
 /******************************************************************************/
+#ifndef EMBEDDB_NO_STDIO
+#endif
 
 #if defined(ARDUINO)
 #endif
+
+static void* spline_alloc(const embedDBAllocator* alloc, size_t size) {
+    if (alloc != NULL && alloc->allocate != NULL) {
+        return alloc->allocate(alloc->ctx, size);
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    return malloc(size);
+#else
+    (void)size;
+    return NULL;
+#endif
+}
+
+static void spline_free(const embedDBAllocator* alloc, void* ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    if (alloc != NULL && alloc->deallocate != NULL) {
+        alloc->deallocate(alloc->ctx, ptr);
+        return;
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    free(ptr);
+#endif
+}
+
+int8_t splineInitWithAllocator(spline* spl, id_t size, size_t maxError, uint8_t keySize, const embedDBAllocator* allocator) {
+    if (spl == NULL || size == 0U || keySize == 0U) {
+        return -1;
+    }
+    uint8_t pointSize = (uint8_t)(sizeof(uint32_t) + keySize);
+    memset(spl, 0, sizeof(*spl));
+    spl->eraseSize = 1;
+    spl->size = size;
+    spl->maxError = maxError;
+    spl->keySize = keySize;
+    spl->allocator = allocator;
+
+    spl->points = spline_alloc(allocator, (size_t)pointSize * size);
+    spl->lastKey = spline_alloc(allocator, keySize);
+    spl->lower = spline_alloc(allocator, pointSize);
+    spl->upper = spline_alloc(allocator, pointSize);
+    spl->firstSplinePoint = spline_alloc(allocator, pointSize);
+
+    if (spl->points == NULL || spl->lastKey == NULL || spl->lower == NULL ||
+        spl->upper == NULL || spl->firstSplinePoint == NULL) {
+        splineClose(spl);
+        return -1;
+    }
+    return 0;
+}
 
 /**
  * @brief    Initialize a spline structure with given maximum size and error.
@@ -80,35 +133,68 @@
  * @param    maxError   Maximum error allowed in spline
  * @param    keySize    Size of key in bytes
  */
-void splineInit(spline *spl, id_t size, size_t maxError, uint8_t keySize) {
-    uint8_t pointSize = sizeof(uint32_t) + keySize;
-    spl->count = 0;
-    spl->pointsStartIndex = 0;
-    spl->eraseSize = 1;
-    spl->size = size;
-    spl->maxError = maxError;
-    spl->points = (void *)malloc(pointSize * size);
-    spl->tempLastPoint = 0;
-    spl->keySize = keySize;
-    spl->lastKey = malloc(keySize);
-    spl->lower = malloc(pointSize);
-    spl->upper = malloc(pointSize);
-    spl->firstSplinePoint = malloc(pointSize);
-    spl->numAddCalls = 0;
+void splineInit(spline* spl, id_t size, size_t maxError, uint8_t keySize) {
+    (void)splineInitWithAllocator(spl, size, maxError, keySize, NULL);
+}
+
+/**
+ * @brief    Exact 64x64 -> 128-bit unsigned multiplication (portable ISO C11).
+ */
+static inline void spline_mul_u64(uint64_t a, uint64_t b, uint64_t* hi, uint64_t* lo) {
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+
+    uint64_t p0 = a_lo * b_lo;
+    uint64_t p1 = a_lo * b_hi;
+    uint64_t p2 = a_hi * b_lo;
+    uint64_t p3 = a_hi * b_hi;
+
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    *lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
+    *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+/**
+ * @brief    Overflow-free signed cross-product comparison of (y1 * x2) vs (y2 * x1).
+ * @return   1 if y1*x2 > y2*x1, -1 if y1*x2 < y2*x1, 0 if equal.
+ */
+static inline int8_t spline_compare_cross(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
+    int neg1 = (y1 < 0 && x2 > 0);
+    int neg2 = (y2 < 0 && x1 > 0);
+    if (neg1 != neg2) {
+        return neg1 ? -1 : 1;
+    }
+
+    uint64_t abs_y1 = (y1 < 0) ? ((uint64_t)(-(y1 + 1)) + 1ULL) : (uint64_t)y1;
+    uint64_t abs_y2 = (y2 < 0) ? ((uint64_t)(-(y2 + 1)) + 1ULL) : (uint64_t)y2;
+
+    uint64_t hi1 = 0, lo1 = 0, hi2 = 0, lo2 = 0;
+    spline_mul_u64(abs_y1, x2, &hi1, &lo1);
+    spline_mul_u64(abs_y2, x1, &hi2, &lo2);
+
+    int cmp = 0;
+    if (hi1 != hi2) {
+        cmp = (hi1 > hi2) ? 1 : -1;
+    } else if (lo1 != lo2) {
+        cmp = (lo1 > lo2) ? 1 : -1;
+    }
+    return neg1 ? (int8_t)(-cmp) : (int8_t)cmp;
 }
 
 /**
  * @brief    Check if first line is to the left (counter-clockwise) of the second.
  */
 static inline int8_t splineIsLeft(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
-    return y1 * x2 > y2 * x1;
+    return (spline_compare_cross(x1, y1, x2, y2) > 0) ? 1 : 0;
 }
 
 /**
  * @brief    Check if first line is to the right (clockwise) of the second.
  */
 static inline int8_t splineIsRight(uint64_t x1, int64_t y1, uint64_t x2, int64_t y2) {
-    return y1 * x2 < y2 * x1;
+    return (spline_compare_cross(x1, y1, x2, y2) < 0) ? 1 : 0;
 }
 
 /**
@@ -117,17 +203,17 @@ static inline int8_t splineIsRight(uint64_t x1, int64_t y1, uint64_t x2, int64_t
  * @param   key     Data key to be added (must be incrementing)
  * @param   page    Page number for spline point to add
  */
-void splineAdd(spline *spl, void *key, uint32_t page) {
+void splineAdd(spline* spl, void* key, uint32_t page) {
     spl->numAddCalls++;
     /* Check if no spline points are currently empty */
     if (spl->numAddCalls == 1) {
         /* Add first point in data set to spline. */
-        void *firstPoint = splinePointLocation(spl, 0);
+        void* firstPoint = splinePointLocation(spl, 0);
         memcpy(firstPoint, key, spl->keySize);
-        memcpy(((int8_t *)firstPoint + spl->keySize), &page, sizeof(uint32_t));
+        memcpy(((int8_t*)firstPoint + spl->keySize), &page, sizeof(uint32_t));
         /* Log first point for wrap around purposes */
         memcpy(spl->firstSplinePoint, key, spl->keySize);
-        memcpy(((int8_t *)spl->firstSplinePoint + spl->keySize), &page, sizeof(uint32_t));
+        memcpy(((int8_t*)spl->firstSplinePoint + spl->keySize), &page, sizeof(uint32_t));
         spl->count++;
         memcpy(spl->lastKey, key, spl->keySize);
         return;
@@ -138,10 +224,10 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
         /* Initialize upper and lower limits using second (unique) data point */
         memcpy(spl->lower, key, spl->keySize);
         uint32_t lowerPage = page < spl->maxError ? 0 : page - spl->maxError;
-        memcpy(((int8_t *)spl->lower + spl->keySize), &lowerPage, sizeof(uint32_t));
+        memcpy(((int8_t*)spl->lower + spl->keySize), &lowerPage, sizeof(uint32_t));
         memcpy(spl->upper, key, spl->keySize);
         uint32_t upperPage = page + spl->maxError;
-        memcpy(((int8_t *)spl->upper + spl->keySize), &upperPage, sizeof(uint32_t));
+        memcpy(((int8_t*)spl->upper + spl->keySize), &upperPage, sizeof(uint32_t));
         memcpy(spl->lastKey, key, spl->keySize);
         spl->lastLoc = page;
     }
@@ -161,67 +247,68 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
 
     uint32_t lastPage = 0;
     uint64_t lastPointKey = 0, upperKey = 0, lowerKey = 0;
-    void *lastPointLocation = splinePointLocation(spl, spl->count - 1);
+    void* lastPointLocation = splinePointLocation(spl, spl->count - 1);
     memcpy(&lastPointKey, lastPointLocation, spl->keySize);
     memcpy(&upperKey, spl->upper, spl->keySize);
     memcpy(&lowerKey, spl->lower, spl->keySize);
-    memcpy(&lastPage, (int8_t *)lastPointLocation + spl->keySize, sizeof(uint32_t));
+    memcpy(&lastPage, (int8_t*)lastPointLocation + spl->keySize, sizeof(uint32_t));
 
-    uint64_t xdiff, upperXDiff, lowerXDiff = 0;
-    uint32_t ydiff, upperYDiff = 0;
-    int64_t lowerYDiff = 0; /* This may be negative */
+    uint64_t xdiff = 0, upperXDiff = 0, lowerXDiff = 0;
+    uint32_t upperPageVal = 0, lowerPageVal = 0;
+    memcpy(&upperPageVal, (int8_t*)spl->upper + spl->keySize, sizeof(uint32_t));
+    memcpy(&lowerPageVal, (int8_t*)spl->lower + spl->keySize, sizeof(uint32_t));
 
     xdiff = keyVal - lastPointKey;
-    ydiff = page - lastPage;
+    int64_t ydiff = (int64_t)page - (int64_t)lastPage;
     upperXDiff = upperKey - lastPointKey;
-    memcpy(&upperYDiff, (int8_t *)spl->upper + spl->keySize, sizeof(uint32_t));
-    upperYDiff -= lastPage;
+    int64_t upperYDiff = (int64_t)upperPageVal - (int64_t)lastPage;
     lowerXDiff = lowerKey - lastPointKey;
-    memcpy(&lowerYDiff, (int8_t *)spl->lower + spl->keySize, sizeof(uint32_t));
-    lowerYDiff -= lastPage;
+    int64_t lowerYDiff = (int64_t)lowerPageVal - (int64_t)lastPage;
 
     if (spl->count >= spl->size) {
-        int8_t eraseResult = splineErase(spl, spl->eraseSize);
+        (void)splineErase(spl, spl->eraseSize);
     }
 
     /* Check if next point still in error corridor */
     if (splineIsLeft(xdiff, ydiff, upperXDiff, upperYDiff) == 1 ||
         splineIsRight(xdiff, ydiff, lowerXDiff, lowerYDiff) == 1) {
         /* Point is not in error corridor. Add previous point to spline. */
-        void *nextSplinePoint = splinePointLocation(spl, spl->count);
+        void* nextSplinePoint = splinePointLocation(spl, spl->count);
         memcpy(nextSplinePoint, spl->lastKey, spl->keySize);
-        memcpy((int8_t *)nextSplinePoint + spl->keySize, &spl->lastLoc, sizeof(uint32_t));
+        memcpy((int8_t*)nextSplinePoint + spl->keySize, &spl->lastLoc, sizeof(uint32_t));
         spl->count++;
         spl->tempLastPoint = 0;
 
         /* Update upper and lower limits. */
         memcpy(spl->lower, key, spl->keySize);
         uint32_t lowerPage = page < spl->maxError ? 0 : page - spl->maxError;
-        memcpy((int8_t *)spl->lower + spl->keySize, &lowerPage, sizeof(uint32_t));
+        memcpy((int8_t*)spl->lower + spl->keySize, &lowerPage, sizeof(uint32_t));
         memcpy(spl->upper, key, spl->keySize);
         uint32_t upperPage = page + spl->maxError;
-        memcpy((int8_t *)spl->upper + spl->keySize, &upperPage, sizeof(uint32_t));
+        memcpy((int8_t*)spl->upper + spl->keySize, &upperPage, sizeof(uint32_t));
 
         /* If we add a point, we might need to erase again */
         if (spl->count >= spl->size) {
-            int8_t eraseResult = splineErase(spl, spl->eraseSize);
+            (void)splineErase(spl, spl->eraseSize);
         }
 
     } else {
         /* Check if must update upper or lower limits */
+        uint32_t candUpperPage = page + spl->maxError;
+        uint32_t candLowerPage = page < spl->maxError ? 0 : page - spl->maxError;
+        int64_t candUpperYDiff = (int64_t)candUpperPage - (int64_t)lastPage;
+        int64_t candLowerYDiff = (int64_t)candLowerPage - (int64_t)lastPage;
 
         /* Upper limit */
-        if (splineIsLeft(upperXDiff, upperYDiff, xdiff, page + spl->maxError - lastPage) == 1) {
+        if (splineIsLeft(upperXDiff, upperYDiff, xdiff, candUpperYDiff) == 1) {
             memcpy(spl->upper, key, spl->keySize);
-            uint32_t upperPage = page + spl->maxError;
-            memcpy((int8_t *)spl->upper + spl->keySize, &upperPage, sizeof(uint32_t));
+            memcpy((int8_t*)spl->upper + spl->keySize, &candUpperPage, sizeof(uint32_t));
         }
 
         /* Lower limit */
-        if (splineIsRight(lowerXDiff, lowerYDiff, xdiff, (page < spl->maxError ? 0 : page - spl->maxError) - lastPage) == 1) {
+        if (splineIsRight(lowerXDiff, lowerYDiff, xdiff, candLowerYDiff) == 1) {
             memcpy(spl->lower, key, spl->keySize);
-            uint32_t lowerPage = page < spl->maxError ? 0 : page - spl->maxError;
-            memcpy((int8_t *)spl->lower + spl->keySize, &lowerPage, sizeof(uint32_t));
+            memcpy((int8_t*)spl->lower + spl->keySize, &candLowerPage, sizeof(uint32_t));
         }
     }
 
@@ -230,9 +317,9 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
     /* Add last key on spline if not already there. */
     /* This will get overwritten the next time a new spline point is added */
     memcpy(spl->lastKey, key, spl->keySize);
-    void *tempSplinePoint = splinePointLocation(spl, spl->count);
+    void* tempSplinePoint = splinePointLocation(spl, spl->count);
     memcpy(tempSplinePoint, spl->lastKey, spl->keySize);
-    memcpy((int8_t *)tempSplinePoint + spl->keySize, &spl->lastLoc, sizeof(uint32_t));
+    memcpy((int8_t*)tempSplinePoint + spl->keySize, &spl->lastLoc, sizeof(uint32_t));
     spl->count++;
 
     spl->tempLastPoint = 1;
@@ -244,7 +331,7 @@ void splineAdd(spline *spl, void *key, uint32_t page) {
  * @param   numPoints   The number of points to remove from the spline
  * @return  Returns zero if successful and one if not
  */
-int splineErase(spline *spl, uint32_t numPoints) {
+int splineErase(spline* spl, uint32_t numPoints) {
     /* If the user tries to delete more points than they allocated or deleting would only leave one spline point */
     if (numPoints > spl->count || spl->count - numPoints == 1)
         return 1;
@@ -267,12 +354,12 @@ int splineErase(spline *spl, uint32_t numPoints) {
  * @param	size		Number of values in array
  * @param	maxError	Maximum error for each spline
  */
-void splineBuild(spline *spl, void **data, id_t size, size_t maxError) {
+void splineBuild(spline* spl, void** data, id_t size, size_t maxError) {
     spl->maxError = maxError;
 
     for (id_t i = 0; i < size; i++) {
-        void *key;
-        memcpy(&key, data + i, sizeof(void *));
+        void* key;
+        memcpy(&key, data + i, sizeof(void*));
         splineAdd(spl, key, i);
     }
 }
@@ -281,22 +368,26 @@ void splineBuild(spline *spl, void **data, id_t size, size_t maxError) {
  * @brief    Print a spline structure.
  * @param    spl     Spline structure
  */
-void splinePrint(spline *spl) {
+void splinePrint(spline* spl) {
+#ifndef EMBEDDB_NO_STDIO
     if (spl == NULL) {
         printf("No spline to print.\n");
         return;
     }
-    printf("Spline max error (%u):\n", spl->maxError);
-    printf("Spline points (%lu):\n", spl->count);
+    printf("Spline max error (%" PRIu32 "):\n", spl->maxError);
+    printf("Spline points (%zu):\n", spl->count);
     uint64_t keyVal = 0;
     uint32_t page = 0;
     for (id_t i = 0; i < spl->count; i++) {
-        void *point = splinePointLocation(spl, i);
+        void* point = splinePointLocation(spl, i);
         memcpy(&keyVal, point, spl->keySize);
-        memcpy(&page, (int8_t *)point + spl->keySize, sizeof(uint32_t));
-        printf("[%u]: (%lu, %d)\n", i, keyVal, page);
+        memcpy(&page, (int8_t*)point + spl->keySize, sizeof(uint32_t));
+        printf("[%" PRIu32 "]: (%" PRIu64 ", %" PRIu32 ")\n", i, keyVal, page);
     }
     printf("\n");
+#else
+    (void)spl;
+#endif
 }
 
 /**
@@ -304,47 +395,42 @@ void splinePrint(spline *spl) {
  * @param    spl     Spline structure
  * @return   size of the spline in bytes
  */
-uint32_t splineSize(spline *spl) {
+uint32_t splineSize(spline* spl) {
     return sizeof(spline) + (spl->size * (spl->keySize + sizeof(uint32_t)));
 }
 
 /**
- * @brief	Performs a recursive binary search on the spine points for a key
- * @param	arr			Array of spline points to search through
- * @param	low		    Lower search bound (Index of spline point)
- * @param	high	    Higher search bound (Index of spline point)
- * @param	key		    Key to search for
- * @param	compareKey	Function to compare keys
- * @return	Index of spline point that is the upper end of the spline segment that contains the key
+ * @brief	Performs an iterative binary search on the spline points for a key (O(1) stack).
  */
-size_t pointsBinarySearch(spline *spl, int low, int high, void *key, int8_t compareKey(void *, void *)) {
-    int32_t mid;
-    if (high >= low) {
-        mid = low + (high - low) / 2;
+size_t pointsBinarySearch(spline* spl, int low, int high, void* key, int8_t compareKey(void*, void*)) {
+    while (high >= low) {
+        int32_t mid = low + (high - low) / 2;
 
-        // If mid is zero, then low = 0 and high = 1. Therefore there is only one spline segment and we return 1, the upper bound.
+        /* If mid is zero, low = 0 and high <= 1 => upper bound of segment 0 is index 1. */
         if (mid == 0) {
             return 1;
         }
 
-        void *midSplinePoint = splinePointLocation(spl, mid);
-        void *midSplineMinusOnePoint = splinePointLocation(spl, mid - 1);
+        void* midSplinePoint = splinePointLocation(spl, (size_t)mid);
+        void* midSplineMinusOnePoint = splinePointLocation(spl, (size_t)(mid - 1));
 
-        if (compareKey(midSplinePoint, key) >= 0 && compareKey(midSplineMinusOnePoint, key) <= 0)
-            return mid;
+        int8_t cmpMid = compareKey(midSplinePoint, key);
+        if (cmpMid >= 0 && compareKey(midSplineMinusOnePoint, key) <= 0) {
+            return (size_t)mid;
+        }
 
-        if (compareKey(midSplinePoint, key) > 0)
-            return pointsBinarySearch(spl, low, mid - 1, key, compareKey);
-
-        return pointsBinarySearch(spl, mid + 1, high, key, compareKey);
+        if (cmpMid > 0) {
+            high = mid - 1;
+        } else {
+            low = mid + 1;
+        }
     }
 
-    mid = low + (high - low) / 2;
+    int32_t mid = low + (high - low) / 2;
     if (mid >= high) {
-        return high;
-    } else {
-        return low;
+        return (high < 1) ? 1U : (size_t)high;
     }
+    return (low < 1) ? 1U : (size_t)low;
 }
 
 /**
@@ -356,58 +442,89 @@ size_t pointsBinarySearch(spline *spl, int low, int high, void *key, int8_t comp
  * @param	low			A return value for the smallest page that it could be on
  * @param	high		A return value for the largest page it could be on
  */
-void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t *loc, id_t *low, id_t *high) {
-    size_t pointIdx;
-    uint64_t keyVal = 0, smallestKeyVal = 0, largestKeyVal = 0;
-    void *smallestSplinePoint = splinePointLocation(spl, 0);
-    void *largestSplinePoint = splinePointLocation(spl, spl->count - 1);
-    memcpy(&keyVal, key, spl->keySize);
-    memcpy(&smallestKeyVal, smallestSplinePoint, spl->keySize);
-    memcpy(&largestKeyVal, largestSplinePoint, spl->keySize);
+void splineFind(spline* spl, void* key, int8_t compareKey(void*, void*), id_t* loc, id_t* low, id_t* high) {
+    if (spl == NULL || key == NULL || compareKey == NULL || loc == NULL || low == NULL || high == NULL || spl->count == 0) {
+        if (loc != NULL) {
+            *loc = 0;
+        }
+        if (low != NULL) {
+            *low = 0;
+        }
+        if (high != NULL) {
+            *high = 0;
+        }
+        return;
+    }
 
-    if (compareKey(key, splinePointLocation(spl, 0)) < 0 || spl->count <= 1) {
+    size_t pointIdx;
+    uint64_t keyVal = 0;
+    void* smallestSplinePoint = splinePointLocation(spl, 0);
+    void* largestSplinePoint = splinePointLocation(spl, spl->count - 1);
+    memcpy(&keyVal, key, spl->keySize);
+
+    if (compareKey(key, smallestSplinePoint) < 0 || spl->count <= 1) {
         // Key is smaller than any we have on record
-        uint32_t lowEstimate, highEstimate, locEstimate = 0;
-        memcpy(&lowEstimate, (int8_t *)spl->firstSplinePoint + spl->keySize, sizeof(uint32_t));
-        memcpy(&highEstimate, (int8_t *)smallestSplinePoint + spl->keySize, sizeof(uint32_t));
-        locEstimate = (lowEstimate + highEstimate) / 2;
+        uint32_t lowEstimate = 0, highEstimate = 0, locEstimate = 0;
+        memcpy(&lowEstimate, (int8_t*)spl->firstSplinePoint + spl->keySize, sizeof(uint32_t));
+        memcpy(&highEstimate, (int8_t*)smallestSplinePoint + spl->keySize, sizeof(uint32_t));
+        locEstimate = lowEstimate + (highEstimate - lowEstimate) / 2U;
 
         memcpy(loc, &locEstimate, sizeof(uint32_t));
         memcpy(low, &lowEstimate, sizeof(uint32_t));
         memcpy(high, &highEstimate, sizeof(uint32_t));
         return;
-    } else if (compareKey(key, splinePointLocation(spl, spl->count - 1)) > 0) {
-        memcpy(loc, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
-        memcpy(low, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
-        memcpy(high, (int8_t *)largestSplinePoint + spl->keySize, sizeof(uint32_t));
+    } else if (compareKey(key, largestSplinePoint) > 0) {
+        memcpy(loc, (int8_t*)largestSplinePoint + spl->keySize, sizeof(uint32_t));
+        memcpy(low, (int8_t*)largestSplinePoint + spl->keySize, sizeof(uint32_t));
+        memcpy(high, (int8_t*)largestSplinePoint + spl->keySize, sizeof(uint32_t));
         return;
     } else {
-        // Perform a binary seach to find the spline point above the key we're looking for
-        pointIdx = pointsBinarySearch(spl, 0, spl->count - 1, key, compareKey);
+        // Perform an iterative binary search to find the spline point above the key we're looking for
+        pointIdx = pointsBinarySearch(spl, 0, (int)(spl->count - 1), key, compareKey);
     }
 
     // Interpolate between two spline points
-    void *downKey = splinePointLocation(spl, pointIdx - 1);
+    void* downKey = splinePointLocation(spl, pointIdx - 1);
     uint32_t downPage = 0;
-    memcpy(&downPage, (int8_t *)downKey + spl->keySize, sizeof(uint32_t));
-    void *upKey = splinePointLocation(spl, pointIdx);
+    memcpy(&downPage, (int8_t*)downKey + spl->keySize, sizeof(uint32_t));
+    void* upKey = splinePointLocation(spl, pointIdx);
     uint32_t upPage = 0;
-    memcpy(&upPage, (int8_t *)upKey + spl->keySize, sizeof(uint32_t));
+    memcpy(&upPage, (int8_t*)upKey + spl->keySize, sizeof(uint32_t));
     uint64_t downKeyVal = 0, upKeyVal = 0;
     memcpy(&downKeyVal, downKey, spl->keySize);
     memcpy(&upKeyVal, upKey, spl->keySize);
 
-    // Estimate location as page number
-    // Keydiff * slope + y
-    id_t locationEstimate = (id_t)((keyVal - downKeyVal) * (upPage - downPage) / (long double)(upKeyVal - downKeyVal)) + downPage;
+    // Estimate location as page number (exact integer math when overflow-free, guarded against div-by-zero)
+    id_t locationEstimate = downPage;
+    if (upKeyVal > downKeyVal && keyVal >= downKeyVal && upPage > downPage) {
+        uint64_t dx = keyVal - downKeyVal;
+        uint64_t span = upKeyVal - downKeyVal;
+        uint64_t dy = (uint64_t)(upPage - downPage);
+        uint64_t offset = 0;
+        if (dx <= UINT64_MAX / dy) {
+            offset = (dx * dy) / span;
+        } else {
+            double est = ((double)dx * (double)dy) / (double)span;
+            if (est < 0.0) {
+                est = 0.0;
+            } else if (est > (double)dy) {
+                est = (double)dy;
+            }
+            offset = (uint64_t)est;
+        }
+        if (offset > dy) {
+            offset = dy;
+        }
+        locationEstimate = downPage + (id_t)offset;
+    }
     memcpy(loc, &locationEstimate, sizeof(id_t));
 
     // Set error bounds based on maxError from spline construction
-    id_t lowEstiamte = (spl->maxError > locationEstimate) ? 0 : locationEstimate - spl->maxError;
-    memcpy(low, &lowEstiamte, sizeof(id_t));
-    void *lastSplinePoint = splinePointLocation(spl, spl->count - 1);
+    id_t lowEstimate = (spl->maxError > locationEstimate) ? 0 : locationEstimate - spl->maxError;
+    memcpy(low, &lowEstimate, sizeof(id_t));
+    void* lastSplinePoint = splinePointLocation(spl, spl->count - 1);
     uint32_t lastSplinePointPage = 0;
-    memcpy(&lastSplinePointPage, (int8_t *)lastSplinePoint + spl->keySize, sizeof(uint32_t));
+    memcpy(&lastSplinePointPage, (int8_t*)lastSplinePoint + spl->keySize, sizeof(uint32_t));
     id_t highEstimate = (locationEstimate + spl->maxError > lastSplinePointPage) ? lastSplinePointPage : locationEstimate + spl->maxError;
     memcpy(high, &highEstimate, sizeof(id_t));
 }
@@ -416,12 +533,31 @@ void splineFind(spline *spl, void *key, int8_t compareKey(void *, void *), id_t 
  * @brief    Free memory allocated for spline structure.
  * @param    spl        Spline structure
  */
-void splineClose(spline *spl) {
-    free(spl->points);
-    free(spl->lastKey);
-    free(spl->lower);
-    free(spl->upper);
-    free(spl->firstSplinePoint);
+void splineClose(spline* spl) {
+    if (spl == NULL) {
+        return;
+    }
+    spline_free(spl->allocator, spl->points);
+    spline_free(spl->allocator, spl->lastKey);
+    spline_free(spl->allocator, spl->lower);
+    spline_free(spl->allocator, spl->upper);
+    spline_free(spl->allocator, spl->firstSplinePoint);
+    spl->points = NULL;
+    spl->lastKey = NULL;
+    spl->lower = NULL;
+    spl->upper = NULL;
+    spl->firstSplinePoint = NULL;
+}
+
+void splineReset(spline* spl) {
+    if (spl == NULL) {
+        return;
+    }
+    spl->count = 0;
+    spl->pointsStartIndex = 0;
+    spl->lastLoc = 0;
+    spl->numAddCalls = 0;
+    spl->tempLastPoint = 0;
 }
 
 /**
@@ -429,8 +565,8 @@ void splineClose(spline *spl) {
  * @param   spl         The spline structure that contains the points
  * @param   pointIndex  The index of the point to return a pointer to
  */
-void *splinePointLocation(spline *spl, size_t pointIndex) {
-    return (int8_t *)spl->points + (((pointIndex + spl->pointsStartIndex) % spl->size) * (spl->keySize + sizeof(uint32_t)));
+void* splinePointLocation(spline* spl, size_t pointIndex) {
+    return (int8_t*)spl->points + (((pointIndex + spl->pointsStartIndex) % spl->size) * (spl->keySize + sizeof(uint32_t)));
 }
 
 /************************************************************embedDB.c************************************************************/
@@ -468,70 +604,171 @@ void *splinePointLocation(spline *spl, size_t pointIndex) {
  *  POSSIBILITY OF SUCH DAMAGE.
  */
 /******************************************************************************/
+#ifndef EMBEDDB_NO_STDIO
+#endif
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+#endif
+
+#ifndef EMBEDDB_DISABLE_ACTIVE_RULES
+#endif
 
 #if defined(ARDUINO)
 #endif
 
 /* Helper Functions */
-int8_t embedDBInitData(embedDBState *state);
-int8_t embedDBInitDataFromFile(embedDBState *state);
-int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state);
-int8_t embedDBInitIndex(embedDBState *state);
-int8_t embedDBInitIndexFromFile(embedDBState *state);
-int8_t embedDBInitVarData(embedDBState *state);
-int8_t embedDBInitVarDataFromFile(embedDBState *state);
-int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state);
-void embedDBInitSplineFromFile(embedDBState *state);
-int32_t getMaxError(embedDBState *state, void *buffer);
-void updateMaximumError(embedDBState *state, void *buffer);
-int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataStream **varData, id_t recordNumber);
-uint32_t cleanSpline(embedDBState *state, uint32_t minPageNumber);
-void readToWriteBuf(embedDBState *state);
-void readToWriteBufVar(embedDBState *state);
+static void* embeddb_alloc(const embedDBAllocator* alloc, size_t size) {
+    if (alloc != NULL && alloc->allocate != NULL) {
+        return alloc->allocate(alloc->ctx, size);
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    return malloc(size);
+#else
+    (void)size;
+    return NULL;
+#endif
+}
 
-void printBitmap(char *bm) {
+static void embeddb_free(const embedDBAllocator* alloc, void* ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    if (alloc != NULL && alloc->deallocate != NULL) {
+        alloc->deallocate(alloc->ctx, ptr);
+        return;
+    }
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
+    free(ptr);
+#endif
+}
+
+static void embeddb_cleanup_spline(embedDBState* state) {
+    if (state != NULL && state->spl != NULL) {
+        splineClose(state->spl);
+        embeddb_free(state->allocator, state->spl);
+        state->spl = NULL;
+    }
+}
+
+static bool page_in_phys_range(id_t cachedPhys, id_t startPhys, id_t count, id_t totalPages) {
+    if (cachedPhys == EMBEDDB_INVALID_PAGE_ID || totalPages == 0 || count == 0) {
+        return false;
+    }
+    if (count >= totalPages) {
+        return true;
+    }
+    id_t rel = (cachedPhys >= startPhys) ? (cachedPhys - startPhys) : (totalPages - startPhys + cachedPhys);
+    return rel < count;
+}
+
+static void invalidate_data_cache_range(embedDBState* state, id_t startPhys, id_t count) {
+    if (page_in_phys_range(state->bufferedPageId, startPhys % state->numDataPages, count, state->numDataPages)) {
+        state->bufferedPageId = EMBEDDB_INVALID_PAGE_ID;
+    }
+}
+
+static void invalidate_index_cache_range(embedDBState* state, id_t startPhys, id_t count) {
+    if (state->numIndexPages > 0 &&
+        page_in_phys_range(state->bufferedIndexPageId, startPhys % state->numIndexPages, count, state->numIndexPages)) {
+        state->bufferedIndexPageId = EMBEDDB_INVALID_PAGE_ID;
+    }
+}
+
+static void invalidate_var_cache_range(embedDBState* state, id_t startPhys, id_t count) {
+    if (state->numVarPages > 0 &&
+        page_in_phys_range(state->bufferedVarPage, startPhys % state->numVarPages, count, state->numVarPages)) {
+        state->bufferedVarPage = EMBEDDB_INVALID_PAGE_ID;
+    }
+}
+
+static uint32_t embeddb_crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+    static const uint32_t tbl[16] = {
+        0x00000000U, 0x1DB71064U, 0x3B6E20C8U, 0x26D930ACU,
+        0x76DC4190U, 0x6B6B51F4U, 0x4DB26158U, 0x5005713CU,
+        0xEDB88320U, 0xF00F9344U, 0xD6D6A3E8U, 0xCB61B38CU,
+        0x9B64C2B0U, 0x86D3D2D4U, 0xA00AE278U, 0xBDBDF21CU};
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        crc = (crc >> 4) ^ tbl[crc & 0x0FU];
+        crc = (crc >> 4) ^ tbl[crc & 0x0FU];
+    }
+    return crc;
+}
+
+static uint32_t embeddb_compute_page_crc32(const void* pageBuf, uint16_t pageSize) {
+    const uint8_t* p = (const uint8_t*)pageBuf;
+    uint32_t crc = 0xFFFFFFFFU;
+    crc = embeddb_crc32_update(crc, p, EMBEDDB_CRC_OFFSET);
+    if (pageSize > (EMBEDDB_CRC_OFFSET + EMBEDDB_CRC_SIZE)) {
+        crc = embeddb_crc32_update(crc, p + EMBEDDB_CRC_OFFSET + EMBEDDB_CRC_SIZE,
+                                   (size_t)pageSize - (EMBEDDB_CRC_OFFSET + EMBEDDB_CRC_SIZE));
+    }
+    return ~crc;
+}
+
+static uint64_t embeddb_count_block_records(embedDBState* state, id_t startPhys) {
+    if (!state->hasPartialFlushes) {
+        return (uint64_t)state->eraseSizeInPages * (uint64_t)state->maxRecordsPerPage;
+    }
+    uint64_t sum = 0;
+    void* readBuf = (int8_t*)state->buffer + (size_t)state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    for (count_t i = 0; i < state->eraseSizeInPages; i++) {
+        id_t phys = (startPhys + i) % state->numDataPages;
+        if (readPage(state, phys) == 0) {
+            sum += EMBEDDB_GET_COUNT(readBuf);
+        }
+    }
+    return sum;
+}
+
+int8_t embedDBInitData(embedDBState* state);
+int8_t embedDBInitDataFromFile(embedDBState* state);
+int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState* state);
+int8_t embedDBInitIndex(embedDBState* state);
+int8_t embedDBInitIndexFromFile(embedDBState* state);
+int8_t embedDBInitVarData(embedDBState* state);
+int8_t embedDBInitVarDataFromFile(embedDBState* state);
+int8_t shiftRecordLevelConsistencyBlocks(embedDBState* state);
+void embedDBInitSplineFromFile(embedDBState* state);
+int32_t getMaxError(embedDBState* state, void* buffer);
+void updateMaximumError(embedDBState* state, void* buffer);
+int8_t embedDBSetupVarDataStream(embedDBState* state, void* key, embedDBVarDataStream** varData, id_t recordNumber);
+uint32_t cleanSpline(embedDBState* state, uint32_t minPageNumber);
+void readToWriteBuf(embedDBState* state);
+void readToWriteBufVar(embedDBState* state);
+
+void printBitmap(char* bm) {
+#ifndef EMBEDDB_NO_STDIO
     for (int8_t i = 0; i <= 7; i++) {
         printf(" " BYTE_TO_BINARY_PATTERN "", BYTE_TO_BINARY(*(bm + i)));
     }
     printf("\n");
+#else
+    (void)bm;
+#endif
 }
 
 /**
  * @brief	Determine if two bitmaps have any overlapping bits
  * @return	1 if there is any overlap, else 0
  */
-int8_t bitmapOverlap(uint8_t *bm1, uint8_t *bm2, int8_t size) {
-    for (int8_t i = 0; i < size; i++)
-        if ((*((uint8_t *)(bm1 + i)) & *((uint8_t *)(bm2 + i))) >= 1)
+int8_t bitmapOverlap(const uint8_t* bm1, const uint8_t* bm2, uint16_t size) {
+    for (uint16_t i = 0; i < size; i++)
+        if ((bm1[i] & bm2[i]) >= 1)
             return 1;
 
     return 0;
 }
 
-void initBufferPage(embedDBState *state, int pageNum) {
-    /* Initialize page */
-    uint16_t i = 0;
-    void *buf = (char *)state->buffer + pageNum * state->pageSize;
+void initBufferPage(embedDBState* state, int pageNum) {
+    /* Initialize page with fast memset */
+    void* buf = (char*)state->buffer + (size_t)pageNum * (size_t)state->pageSize;
+    memset(buf, 0, state->pageSize);
 
-    for (i = 0; i < state->pageSize; i++) {
-        ((int8_t *)buf)[i] = 0;
-    }
-
-    if (pageNum != EMBEDDB_VAR_WRITE_BUFFER(state->parameters)) {
-        /* Initialize header key min. Max and sum is already set to zero by the
-         * for-loop above */
-        void *min = EMBEDDB_GET_MIN_KEY(buf);
-        /* Initialize min to all 1s */
-        for (i = 0; i < state->keySize; i++) {
-            ((int8_t *)min)[i] = 1;
-        }
-
-        /* Initialize data min. */
-        min = EMBEDDB_GET_MIN_DATA(buf, state);
-        /* Initialize min to all 1s */
-        for (i = 0; i < state->dataSize; i++) {
-            ((int8_t *)min)[i] = 1;
-        }
+    if (pageNum != EMBEDDB_VAR_WRITE_BUFFER(state->parameters) &&
+        EMBEDDB_USING_MAX_MIN(state->parameters)) {
+        /* Initialize header min key and min data fields */
+        memset(EMBEDDB_GET_MIN_KEY(buf, state), 1, state->keySize);
+        memset(EMBEDDB_GET_MIN_DATA(buf, state), 1, state->dataSize);
     }
 }
 
@@ -540,8 +777,8 @@ void initBufferPage(embedDBState *state, int pageNum) {
  * @param   state   embedDB algorithm state structure
  * @param   buffer  In memory page buffer with node data
  */
-void *embedDBGetMinKey(embedDBState *state, void *buffer) {
-    return (void *)((int8_t *)buffer + state->headerSize);
+void* embedDBGetMinKey(embedDBState* state, void* buffer) {
+    return (void*)((int8_t*)buffer + state->headerSize);
 }
 
 /**
@@ -549,9 +786,9 @@ void *embedDBGetMinKey(embedDBState *state, void *buffer) {
  * @param   state   embedDB algorithm state structure
  * @param   buffer  In memory page buffer with node data
  */
-void *embedDBGetMaxKey(embedDBState *state, void *buffer) {
+void* embedDBGetMaxKey(embedDBState* state, void* buffer) {
     int16_t count = EMBEDDB_GET_COUNT(buffer);
-    return (void *)((int8_t *)buffer + state->headerSize + (count - 1) * state->recordSize);
+    return (void*)((int8_t*)buffer + state->headerSize + (count - 1) * state->recordSize);
 }
 
 /**
@@ -560,12 +797,40 @@ void *embedDBGetMaxKey(embedDBState *state, void *buffer) {
  * @param   indexMaxError   max error of indexing structure (spline)
  * @return  Return 0 if success. Non-zero value if error.
  */
-int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
-    if (state->keySize > 8) {
+int8_t embedDBInit(embedDBState* state, size_t indexMaxError) {
+    if (state == NULL || state->buffer == NULL || state->fileInterface == NULL || state->pageSize == 0 ||
+        state->compareKey == NULL) {
+        return EMBEDDB_ERR_ERROR;
+    }
+
+    if (state->bufferSizeInBytes != 0U) {
+        uint32_t requiredPages = 2U;
+        if (EMBEDDB_USING_INDEX(state->parameters)) {
+            requiredPages += 2U;
+        }
+        if (EMBEDDB_USING_VDATA(state->parameters)) {
+            requiredPages += 2U;
+        }
+        if (state->bufferSizeInBytes < requiredPages * (uint32_t)state->pageSize) {
 #ifdef PRINT_ERRORS
-        printf("ERROR: Key size is too large. Max key size is 8 bytes.\n");
+            printf("ERROR: Pre-allocated page buffer is smaller than required pages.\n");
 #endif
-        return -1;
+            return EMBEDDB_ERR_ERROR;
+        }
+    }
+
+    if (state->keySize == 0 || state->keySize > 8) {
+#ifdef PRINT_ERRORS
+        printf("ERROR: Key size must be between 1 and 8 bytes.\n");
+#endif
+        return EMBEDDB_ERR_ERROR;
+    }
+
+    if (state->eraseSizeInPages == 0) {
+#ifdef PRINT_ERRORS
+        printf("ERROR: eraseSizeInPages must be greater than 0.\n");
+#endif
+        return EMBEDDB_ERR_ERROR;
     }
 
     /* check the number of allocated pages is a multiple of the erase size */
@@ -573,63 +838,90 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #ifdef PRINT_ERRORS
         printf("ERROR: The number of allocated data pages must be divisible by the erase size in pages.\n");
 #endif
-        return -1;
+        return EMBEDDB_ERR_ERROR;
     }
 
-    if (state->numDataPages < (EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters) ? 4 : 2) * state->eraseSizeInPages) {
+    if (state->numDataPages < (EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters) ? 4U : 2U) * state->eraseSizeInPages) {
 #ifdef PRINT_ERRORS
         printf("ERROR: The minimum number of data pages is twice the eraseSizeInPages or 4 times the eraseSizeInPages if using record-level consistency.\n");
 #endif
-        return -1;
+        return EMBEDDB_ERR_ERROR;
     }
 
-    state->recordSize = state->keySize + state->dataSize;
+    uint32_t computedRecordSize = (uint32_t)state->keySize + (uint32_t)state->dataSize;
     if (EMBEDDB_USING_VDATA(state->parameters)) {
         if (state->numVarPages % state->eraseSizeInPages != 0) {
 #ifdef PRINT_ERRORS
             printf("ERROR: The number of allocated variable data pages must be divisible by the erase size in pages.\n");
 #endif
-            return -1;
+            return EMBEDDB_ERR_ERROR;
         }
-        state->recordSize += 4;
+        computedRecordSize += 4U;
     }
+    if (computedRecordSize == 0U || computedRecordSize > UINT16_MAX) {
+        return EMBEDDB_ERR_ERROR;
+    }
+    state->recordSize = (uint16_t)computedRecordSize;
 
-    state->indexMaxError = indexMaxError;
+    state->indexMaxError = (int32_t)indexMaxError;
 
-    /* Calculate block header size */
-
-    /* Header size depends on bitmap size: 6 + X bytes: 4 byte id, 2 for record count, X for bitmap. */
-    state->headerSize = 6;
+    /* Calculate block header size: 6 + optional CRC (4) + optional bitmap + optional min/max */
+    uint32_t computedHeaderSize = 6U + (EMBEDDB_USING_CRC(state->parameters) ? EMBEDDB_CRC_SIZE : 0U);
     if (EMBEDDB_USING_INDEX(state->parameters)) {
         if (state->numIndexPages % state->eraseSizeInPages != 0) {
 #ifdef PRINT_ERRORS
             printf("ERROR: The number of allocated index pages must be divisible by the erase size in pages.\n");
 #endif
-            return -1;
+            return EMBEDDB_ERR_ERROR;
         }
-        state->headerSize += state->bitmapSize;
+        if (state->bitmapSize == 0 || state->pageSize <= EMBEDDB_IDX_HEADER_SIZE ||
+            ((uint32_t)(state->pageSize - EMBEDDB_IDX_HEADER_SIZE) / state->bitmapSize) == 0U) {
+            return EMBEDDB_ERR_ERROR;
+        }
+        computedHeaderSize += state->bitmapSize;
     }
 
-    if (EMBEDDB_USING_MAX_MIN(state->parameters))
-        state->headerSize += state->keySize * 2 + state->dataSize * 2;
+    if (EMBEDDB_USING_MAX_MIN(state->parameters)) {
+        computedHeaderSize += (uint32_t)state->keySize * 2U + (uint32_t)state->dataSize * 2U;
+    }
 
-    /* Flags to show that these values have not been initalized with actual data yet */
-    state->bufferedPageId = -1;
-    state->bufferedIndexPageId = -1;
-    state->bufferedVarPage = -1;
+    if (computedHeaderSize >= state->pageSize || computedHeaderSize > UINT16_MAX) {
+#ifdef PRINT_ERRORS
+        printf("ERROR: Page header size exceeds pageSize.\n");
+#endif
+        return EMBEDDB_ERR_ERROR;
+    }
+    state->headerSize = (uint16_t)computedHeaderSize;
+
+    /* Flags to show that these values have not been initialized with actual data yet */
+    state->bufferedPageId = EMBEDDB_INVALID_PAGE_ID;
+    state->bufferedIndexPageId = EMBEDDB_INVALID_PAGE_ID;
+    state->bufferedVarPage = EMBEDDB_INVALID_PAGE_ID;
 
     /* Calculate number of records per page */
-    state->maxRecordsPerPage = (state->pageSize - state->headerSize) / state->recordSize;
+    state->maxRecordsPerPage = (count_t)((state->pageSize - state->headerSize) / state->recordSize);
+    if (state->maxRecordsPerPage == 0U) {
+#ifdef PRINT_ERRORS
+        printf("ERROR: Record does not fit in page payload.\n");
+#endif
+        return EMBEDDB_ERR_ERROR;
+    }
 
     /* Initialize max error to maximum records per page */
     state->maxError = state->maxRecordsPerPage;
+
+    /* Initialize runtime metadata fields before data recovery */
+    state->totalRecords = 0;
+    memset(state->lastKey, 0, sizeof(state->lastKey));
+    state->hasLastKey = 0;
+    state->hasPartialFlushes = 0;
 
     /* Allocate first page of buffer as output page */
     initBufferPage(state, 0);
 
     if (state->numDataPages < (EMBEDDB_USING_INDEX(state->parameters) * 2 + 2) * state->eraseSizeInPages) {
 #ifdef PRINT_ERRORS
-        printf("ERROR: Number of pages allocated must be at least twice erase block size for embedDB and four times when using indexing. Memory pages: %d\n", state->numDataPages);
+        printf("ERROR: Number of pages allocated must be at least twice erase block size for embedDB and four times when using indexing. Memory pages: %" PRIu32 "\n", state->numDataPages);
 #endif
         return -1;
     }
@@ -642,15 +934,18 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #endif
             return -1;
         }
-        state->spl = malloc(sizeof(spline));
-        splineInit(state->spl, state->numSplinePoints, indexMaxError, state->keySize);
+        state->spl = (spline*)embeddb_alloc(state->allocator, sizeof(spline));
+        if (state->spl == NULL ||
+            splineInitWithAllocator(state->spl, state->numSplinePoints, indexMaxError, state->keySize, state->allocator) != 0) {
+            embeddb_cleanup_spline(state);
+            return -1;
+        }
     }
 
     /* Allocate file for data*/
-    int8_t dataInitResult = 0;
-    dataInitResult = embedDBInitData(state);
-
+    int8_t dataInitResult = embedDBInitData(state);
     if (dataInitResult != 0) {
+        embeddb_cleanup_spline(state);
         return dataInitResult;
     }
 
@@ -661,6 +956,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #ifdef PRINT_ERRORS
             printf("ERROR: embedDB using index requires at least 4 page buffers.\n");
 #endif
+            embeddb_cleanup_spline(state);
             return -1;
         } else {
             indexInitResult = embedDBInitIndex(state);
@@ -671,6 +967,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
     }
 
     if (indexInitResult != 0) {
+        embeddb_cleanup_spline(state);
         return indexInitResult;
     }
 
@@ -681,9 +978,13 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
 #ifdef PRINT_ERRORS
             printf("ERROR: embedDB using variable records requires at least 4 page buffers if there is no index and 6 if there is.\n");
 #endif
+            embeddb_cleanup_spline(state);
             return -1;
         } else {
             varDataInitResult = embedDBInitVarData(state);
+        }
+        if (varDataInitResult != 0) {
+            embeddb_cleanup_spline(state);
         }
         return varDataInitResult;
     } else {
@@ -695,7 +996,7 @@ int8_t embedDBInit(embedDBState *state, size_t indexMaxError) {
     return 0;
 }
 
-int8_t embedDBInitData(embedDBState *state) {
+int8_t embedDBInitData(embedDBState* state) {
     state->nextDataPageId = 0;
     state->nextDataPageId = 0;
     state->numAvailDataPages = state->numDataPages;
@@ -739,7 +1040,7 @@ int8_t embedDBInitData(embedDBState *state) {
     return 0;
 }
 
-int8_t embedDBInitDataFromFile(embedDBState *state) {
+int8_t embedDBInitDataFromFile(embedDBState* state) {
     id_t logicalPageId = 0;
     id_t maxLogicalPageId = 0;
     id_t physicalPageId = 0;
@@ -747,78 +1048,100 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
     count_t blockSize = state->eraseSizeInPages;
     bool validData = false;
     bool hasData = false;
-    void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    void* buffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
 
-    /* This will become zero if there is no more to read */
-    int8_t moreToRead = !(readPage(state, physicalPageId));
-
-    /* this handles the case where the first page may have been erased, so has junk data and we actually need to start from the second page */
-    uint32_t i = 0;
-    int8_t numRecords = 0;
-    while (moreToRead && i < 2) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == count;
-        numRecords = EMBEDDB_GET_COUNT(buffer);
-        if (validData && numRecords > 0 && numRecords < state->maxRecordsPerPage + 1) {
-            hasData = true;
-            maxLogicalPageId = logicalPageId;
-            physicalPageId++;
-            updateMaximumError(state, buffer);
-            count++;
-            i = 2;
-        } else {
-            physicalPageId += blockSize;
-            count += blockSize;
+    /* Scan block boundaries until finding the first valid data block (supports erased/pruned leading blocks) */
+    count_t numRecords = 0;
+    int8_t readRes = readPage(state, physicalPageId);
+    while (readRes != -1 && physicalPageId < state->numDataPages) {
+        if (readRes == 0) {
+            memcpy(&logicalPageId, buffer, sizeof(id_t));
+            validData = (logicalPageId % state->numDataPages == count);
+            numRecords = EMBEDDB_GET_COUNT(buffer);
+            if (validData && numRecords > 0 && numRecords <= state->maxRecordsPerPage) {
+                hasData = true;
+                maxLogicalPageId = logicalPageId;
+                updateMaximumError(state, buffer);
+                break;
+            }
         }
-        moreToRead = !(readPage(state, physicalPageId));
-        i++;
+        physicalPageId += blockSize;
+        count += blockSize;
+        if (physicalPageId >= state->numDataPages) {
+            break;
+        }
+        readRes = readPage(state, physicalPageId);
     }
 
-    /* if we have no valid data, we just have an empty file can can start from the scratch */
+    /* if we have no valid data, we just have an empty file and can start from scratch */
     if (!hasData)
         return 0;
 
-    while (moreToRead && count < state->numDataPages) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == count;
-        if (validData && logicalPageId == maxLogicalPageId + 1) {
-            maxLogicalPageId = logicalPageId;
-            physicalPageId++;
-            updateMaximumError(state, buffer);
-            moreToRead = !(readPage(state, physicalPageId));
-            count++;
-        } else {
-            break;
+    /* Binary search over [firstValidPhys + 1, numDataPages - 1] for the highest contiguous logicalPageId */
+    id_t firstValidPhys = physicalPageId;
+    id_t firstLogical = maxLogicalPageId;
+    id_t maxPhysicalPageId = firstValidPhys;
+    if (firstValidPhys + 1 < state->numDataPages) {
+        id_t lo = firstValidPhys + 1;
+        id_t hi = state->numDataPages - 1;
+        while (lo <= hi) {
+            id_t mid = lo + (hi - lo) / 2;
+            if (readPage(state, mid) == 0) {
+                memcpy(&logicalPageId, buffer, sizeof(id_t));
+                numRecords = EMBEDDB_GET_COUNT(buffer);
+                id_t expectedLogical = firstLogical + (mid - firstValidPhys);
+                if (logicalPageId == expectedLogical &&
+                    logicalPageId % state->numDataPages == mid &&
+                    numRecords > 0 && numRecords <= state->maxRecordsPerPage) {
+                    maxPhysicalPageId = mid;
+                    maxLogicalPageId = logicalPageId;
+                    updateMaximumError(state, buffer);
+                    lo = mid + 1;
+                    continue;
+                }
+            }
+            if (mid == 0) {
+                break;
+            }
+            hi = mid - 1;
         }
     }
 
+    physicalPageId = maxPhysicalPageId + 1;
+    count = physicalPageId;
+    int8_t afterMaxRes = (physicalPageId < state->numDataPages) ? readPage(state, physicalPageId) : -1;
+
     /*
-     * Now we need to find where the page with the smallest key that is still valid.
-     * The default case is we have not wrapped and the page number for the physical page with the smallest key is 0.
+     * Now find the physical page with the smallest key that is still valid.
+     * Default when not wrapped is firstValidPhys (0 normally, >0 if leading blocks were pruned).
      */
-    id_t physicalPageIDOfSmallestData = 0;
+    id_t physicalPageIDOfSmallestData = firstValidPhys;
 
-    /* check if data exists at this location */
-    if (moreToRead && count < state->numDataPages) {
-        /* find where the next block boundary is */
+    /* check if wrapped data exists past the current block boundary */
+    if (afterMaxRes != -1 && count < state->numDataPages) {
+        /* find where the next block boundary is (always advance to next block when on a boundary) */
         id_t pagesToBlockBoundary = blockSize - (count % blockSize);
+        id_t candPhys = (physicalPageId + pagesToBlockBoundary) % state->numDataPages;
 
-        /* go to the next block boundary */
-        physicalPageId = (physicalPageId + pagesToBlockBoundary) % state->numDataPages;
-        moreToRead = !(readPage(state, physicalPageId));
-
-        /* there should have been more to read because the file should not be empty at this point if it was not empty at the previous block */
-        if (!moreToRead) {
-            return -1;
-        }
-
-        /* check if data is valid or if it is junk */
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == physicalPageId;
-
-        /* this means we have wrapped and our start is actually here */
-        if (validData) {
-            physicalPageIDOfSmallestData = physicalPageId;
+        while (candPhys != firstValidPhys) {
+            int8_t candRes = readPage(state, candPhys);
+            if (candRes == -1) {
+                break;
+            }
+            if (candRes == 0) {
+                memcpy(&logicalPageId, buffer, sizeof(id_t));
+                numRecords = EMBEDDB_GET_COUNT(buffer);
+                validData = (logicalPageId % state->numDataPages == candPhys) &&
+                            (numRecords > 0 && numRecords <= state->maxRecordsPerPage);
+                if (validData) {
+                    physicalPageIDOfSmallestData = candPhys;
+                    break;
+                }
+            }
+            if (candPhys + blockSize >= state->numDataPages) {
+                break;
+            }
+            candPhys += blockSize;
         }
     }
 
@@ -827,8 +1150,18 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
     memcpy(&(state->minDataPageId), buffer, sizeof(id_t));
     state->numAvailDataPages = state->numDataPages + state->minDataPageId - maxLogicalPageId - 1;
 
-    /* Put largest key back into the buffer */
-    readPage(state, (state->nextDataPageId - 1) % state->numDataPages);
+    /* Put largest key back into the buffer and populate cached metadata */
+    if (readPage(state, (state->nextDataPageId - 1) % state->numDataPages) == 0) {
+        count_t lastCount = EMBEDDB_GET_COUNT(buffer);
+        if (lastCount > 0) {
+            memcpy(state->lastKey, embedDBGetMaxKey(state, buffer), state->keySize);
+            state->hasLastKey = 1;
+        }
+        id_t diskPages = state->nextDataPageId - state->minDataPageId;
+        state->totalRecords = (diskPages > 0)
+                                  ? ((uint64_t)(diskPages - 1U) * (uint64_t)state->maxRecordsPerPage + (uint64_t)lastCount)
+                                  : 0ULL;
+    }
 
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         embedDBInitSplineFromFile(state);
@@ -837,7 +1170,7 @@ int8_t embedDBInitDataFromFile(embedDBState *state) {
     return 0;
 }
 
-int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
+int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState* state) {
     id_t logicalPageId = 0;
     id_t maxLogicalPageId = 0;
     id_t physicalPageId = 0;
@@ -845,67 +1178,83 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
     count_t blockSize = state->eraseSizeInPages;
     bool validData = false;
     bool hasPermanentData = false;
-    void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    void* buffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
 
-    /* This will become zero if there is no more to read */
-    int8_t moreToRead = !(readPage(state, physicalPageId));
-
-    /* This handles the case that the first three pages may not have valid data in them.
-     * They may be either an erased page or pages for record-level consistency.
-     */
-    uint32_t i = 0;
-    int8_t numRecords = 0;
-    while (moreToRead && i < 4) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        validData = logicalPageId % state->numDataPages == count;
-        numRecords = EMBEDDB_GET_COUNT(buffer);
-        if (validData && numRecords > 0 && numRecords < state->maxRecordsPerPage + 1) {
-            /* Setup for next loop so it does not have to worry about setting the initial values */
-            hasPermanentData = true;
-            maxLogicalPageId = logicalPageId;
-            physicalPageId++;
-            updateMaximumError(state, buffer);
-            count++;
-            i = 4;
-        } else {
-            physicalPageId += blockSize;
-            count += blockSize;
-        }
-        moreToRead = !(readPage(state, physicalPageId));
-        i++;
-    }
-
-    if (hasPermanentData) {
-        while (moreToRead && count < state->numDataPages) {
+    /* Scan block boundaries until finding the first valid permanent data block */
+    count_t numRecords = 0;
+    int8_t readRes = readPage(state, physicalPageId);
+    while (readRes != -1 && physicalPageId < state->numDataPages) {
+        if (readRes == 0) {
             memcpy(&logicalPageId, buffer, sizeof(id_t));
-            validData = logicalPageId % state->numDataPages == count;
-            if (validData && logicalPageId == maxLogicalPageId + 1) {
+            validData = (logicalPageId % state->numDataPages == count);
+            numRecords = EMBEDDB_GET_COUNT(buffer);
+            if (validData && numRecords > 0 && numRecords <= state->maxRecordsPerPage) {
+                hasPermanentData = true;
                 maxLogicalPageId = logicalPageId;
-                physicalPageId++;
                 updateMaximumError(state, buffer);
-                moreToRead = !(readPage(state, physicalPageId));
-                count++;
-            } else {
                 break;
             }
         }
+        physicalPageId += blockSize;
+        count += blockSize;
+        if (physicalPageId >= state->numDataPages) {
+            break;
+        }
+        readRes = readPage(state, physicalPageId);
+    }
+
+    id_t firstValidPhys = physicalPageId;
+    if (hasPermanentData) {
+        /* O(log N) binary search over [firstValidPhys + 1, numDataPages - 1] for highest contiguous logicalPageId */
+        id_t firstLogical = maxLogicalPageId;
+        id_t maxPhysicalPageId = firstValidPhys;
+        if (firstValidPhys + 1 < state->numDataPages) {
+            id_t lo = firstValidPhys + 1;
+            id_t hi = state->numDataPages - 1;
+            while (lo <= hi) {
+                id_t mid = lo + (hi - lo) / 2;
+                if (readPage(state, mid) == 0) {
+                    memcpy(&logicalPageId, buffer, sizeof(id_t));
+                    numRecords = EMBEDDB_GET_COUNT(buffer);
+                    id_t expectedLogical = firstLogical + (mid - firstValidPhys);
+                    if (logicalPageId == expectedLogical &&
+                        logicalPageId % state->numDataPages == mid &&
+                        numRecords > 0 && numRecords <= state->maxRecordsPerPage) {
+                        maxPhysicalPageId = mid;
+                        maxLogicalPageId = logicalPageId;
+                        updateMaximumError(state, buffer);
+                        lo = mid + 1;
+                        continue;
+                    }
+                }
+                if (mid == 0) {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        physicalPageId = maxPhysicalPageId + 1;
+        count = physicalPageId;
     } else {
-        /* Case where the there is no permanent pages written, but we may still have record-level consistency records in block 2 */
+        /* Case where there are no permanent pages written, but we may still have record-level consistency records in block 1 */
+        firstValidPhys = 0;
         count = 0;
         physicalPageId = 0;
     }
 
     /* find where the next block boundary is */
     id_t pagesToBlockBoundary = blockSize - (count % blockSize);
-    /* if we are on a block-boundary, we erase the next page in case the erase failed and then skip to the start of the next block */
+    /* if we are on a block-boundary, we erase the next block in case the erase failed and then skip to the start of the next block */
     if (pagesToBlockBoundary == blockSize) {
-        int8_t eraseSuccess = state->fileInterface->erase(count, count + blockSize, state->pageSize, state->dataFile);
+        id_t eraseStart = count % state->numDataPages;
+        int8_t eraseSuccess = state->fileInterface->erase(eraseStart, eraseStart + blockSize, state->pageSize, state->dataFile);
         if (!eraseSuccess) {
 #ifdef PRINT_ERRORS
             printf("Error: Unable to erase data page during recovery!\n");
 #endif
             return -1;
         }
+        invalidate_data_cache_range(state, eraseStart, blockSize);
     }
 
     /* go to the next block boundary */
@@ -913,32 +1262,34 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
     state->rlcPhysicalStartingPage = physicalPageId;
     state->nextRLCPhysicalPageLocation = physicalPageId;
 
-    /* record-level consistency recovery algorithm */
+    /* record-level consistency recovery algorithm (skips CRC-corrupted torn-write pages cleanly) */
     uint32_t numPagesRead = 0;
     uint32_t numPagesToRead = blockSize * 2;
     uint32_t rlcMaxLogicalPageNumber = UINT32_MAX;
     uint32_t rlcMaxRecordCount = UINT32_MAX;
     uint32_t rlcMaxPage = UINT32_MAX;
-    moreToRead = !(readPage(state, physicalPageId));
-    while (moreToRead && numPagesRead < numPagesToRead) {
-        memcpy(&logicalPageId, buffer, sizeof(id_t));
-        /* If the next logical page number is not the one after the max data page, we can just skip to the next page.
-         * We also need to read the page if there are no permanent records but the logicalPageId is zero, as this indicates we have record-level consistency records
-         */
-        if (logicalPageId == maxLogicalPageId + 1 || (logicalPageId == 0 && !hasPermanentData)) {
-            uint32_t numRecords = EMBEDDB_GET_COUNT(buffer);
-            if (rlcMaxRecordCount == UINT32_MAX || numRecords > rlcMaxRecordCount) {
-                rlcMaxRecordCount = numRecords;
-                rlcMaxLogicalPageNumber = logicalPageId;
-                rlcMaxPage = numPagesRead;
+    while (numPagesRead < numPagesToRead) {
+        int8_t rlcReadRes = readPage(state, physicalPageId);
+        if (rlcReadRes == -1) {
+            break;
+        }
+        if (rlcReadRes == 0) {
+            memcpy(&logicalPageId, buffer, sizeof(id_t));
+            if (logicalPageId == maxLogicalPageId + 1 || (logicalPageId == 0 && !hasPermanentData)) {
+                uint32_t rlcNumRecords = EMBEDDB_GET_COUNT(buffer);
+                if (rlcNumRecords > 0 && rlcNumRecords <= state->maxRecordsPerPage &&
+                    (rlcMaxRecordCount == UINT32_MAX || rlcNumRecords > rlcMaxRecordCount)) {
+                    rlcMaxRecordCount = rlcNumRecords;
+                    rlcMaxLogicalPageNumber = logicalPageId;
+                    rlcMaxPage = numPagesRead;
+                }
             }
         }
         physicalPageId = (physicalPageId + 1) % state->numDataPages;
-        moreToRead = !(readPage(state, physicalPageId));
         numPagesRead++;
     }
 
-    /* need to find large record-level consistency page to place back into the buffer and either one or both of the record-level consistency pages */
+    /* need to find large record-level consistency page to place back into the buffer and erase either one or both RLC blocks */
     uint32_t eraseStartingPage = 0;
     uint32_t eraseEndingPage = 0;
     uint32_t numBlocksToErase = 0;
@@ -960,7 +1311,7 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
         numBlocksToErase = 1;
     }
 
-    for (uint32_t i = 0; i < numBlocksToErase; i++) {
+    for (uint32_t j = 0; j < numBlocksToErase; j++) {
         eraseEndingPage = eraseStartingPage + blockSize;
         int8_t eraseSuccess = state->fileInterface->erase(eraseStartingPage, eraseEndingPage, state->pageSize, state->dataFile);
         if (!eraseSuccess) {
@@ -969,18 +1320,23 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
 #endif
             return -1;
         }
+        invalidate_data_cache_range(state, eraseStartingPage, blockSize);
         eraseStartingPage = eraseEndingPage % state->numDataPages;
     }
 
-    /* if we don't have any permanent data, we can just return now that the record-level consistency records have been handled */
+    /* if we don't have any permanent data, update metadata from write buffer if RLC recovered records */
     if (!hasPermanentData) {
+        count_t wbCount = EMBEDDB_GET_COUNT(state->buffer);
+        if (wbCount > 0) {
+            memcpy(state->lastKey, embedDBGetMaxKey(state, state->buffer), state->keySize);
+            state->hasLastKey = 1;
+            state->totalRecords = wbCount;
+        }
         return 0;
     }
 
-    /* Now check if we have wrapped after the record level consistency.
-     * The default case is we start at beginning of data file.
-     */
-    id_t physicalPageIDOfSmallestData = 0;
+    /* Now check if we have wrapped after the record level consistency. */
+    id_t physicalPageIDOfSmallestData = firstValidPhys;
 
     physicalPageId = (state->rlcPhysicalStartingPage + 2 * blockSize) % state->numDataPages;
     int8_t readSuccess = readPage(state, physicalPageId);
@@ -999,8 +1355,26 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
     memcpy(&(state->minDataPageId), buffer, sizeof(id_t));
     state->numAvailDataPages = state->numDataPages + state->minDataPageId - maxLogicalPageId - 1 - (2 * blockSize);
 
-    /* Put largest key back into the buffer */
-    readPage(state, (state->nextDataPageId - 1) % state->numDataPages);
+    /* Put largest key back into the buffer and populate cached metadata */
+    count_t lastDiskCount = 0;
+    if (readPage(state, (state->nextDataPageId - 1) % state->numDataPages) == 0) {
+        lastDiskCount = EMBEDDB_GET_COUNT(buffer);
+        if (lastDiskCount > 0) {
+            memcpy(state->lastKey, embedDBGetMaxKey(state, buffer), state->keySize);
+            state->hasLastKey = 1;
+        }
+    }
+    count_t wbCount = EMBEDDB_GET_COUNT(state->buffer);
+    if (wbCount > 0) {
+        memcpy(state->lastKey, embedDBGetMaxKey(state, state->buffer), state->keySize);
+        state->hasLastKey = 1;
+    }
+    id_t diskPages = state->nextDataPageId - state->minDataPageId;
+    state->totalRecords = ((diskPages > 0)
+                               ? ((uint64_t)(diskPages - 1U) * (uint64_t)state->maxRecordsPerPage + (uint64_t)lastDiskCount)
+                               : 0ULL) +
+                          (uint64_t)wbCount;
+
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         embedDBInitSplineFromFile(state);
     }
@@ -1008,19 +1382,38 @@ int8_t embedDBInitDataFromFileWithRecordLevelConsistency(embedDBState *state) {
     return 0;
 }
 
-void embedDBInitSplineFromFile(embedDBState *state) {
-    id_t pageNumberToRead = state->minDataPageId;
-    void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
-    id_t pagesRead = 0;
+void embedDBInitSplineFromFile(embedDBState* state) {
+    void* buffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
     id_t numberOfPagesToRead = state->nextDataPageId - state->minDataPageId;
-    while (pagesRead < numberOfPagesToRead) {
-        readPage(state, pageNumberToRead % state->numDataPages);
-        splineAdd(state->spl, embedDBGetMinKey(state, buffer), pageNumberToRead++);
-        pagesRead++;
+    if (numberOfPagesToRead == 0) {
+        return;
+    }
+
+    /* Sample at most numSplinePoints equidistant pages for O(1)-bounded startup */
+    id_t step = 1;
+    if (state->numSplinePoints > 1 && numberOfPagesToRead > state->numSplinePoints) {
+        step = (numberOfPagesToRead - 1) / (state->numSplinePoints - 1);
+        if (step == 0) {
+            step = 1;
+        }
+    }
+
+    id_t lastAddedPage = UINT32_MAX;
+    for (id_t offset = 0; offset < numberOfPagesToRead; offset += step) {
+        id_t pageNum = state->minDataPageId + offset;
+        if (readPage(state, pageNum % state->numDataPages) == 0) {
+            splineAdd(state->spl, embedDBGetMinKey(state, buffer), pageNum);
+            lastAddedPage = pageNum;
+        }
+    }
+
+    id_t lastPage = state->nextDataPageId - 1;
+    if (lastAddedPage != lastPage && readPage(state, lastPage % state->numDataPages) == 0) {
+        splineAdd(state->spl, embedDBGetMinKey(state, buffer), lastPage);
     }
 }
 
-int8_t embedDBInitIndex(embedDBState *state) {
+int8_t embedDBInitIndex(embedDBState* state) {
     /* Setup index file. */
 
     /* 4 for id, 2 for count, 2 unused, 4 for minKey (pageId), 4 for maxKey (pageId) */
@@ -1030,8 +1423,8 @@ int8_t embedDBInitIndex(embedDBState *state) {
     initBufferPage(state, EMBEDDB_INDEX_WRITE_BUFFER);
 
     /* Add page id to minimum value spot in page */
-    void *buf = (int8_t *)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
-    id_t *ptr = ((id_t *)((int8_t *)buf + 8));
+    void* buf = (int8_t*)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
+    id_t* ptr = ((id_t*)((int8_t*)buf + 8));
     *ptr = state->nextDataPageId;
 
     state->nextIdxPageId = 0;
@@ -1077,7 +1470,7 @@ int8_t embedDBInitIndex(embedDBState *state) {
     return 0;
 }
 
-int8_t embedDBInitIndexFromFile(embedDBState *state) {
+int8_t embedDBInitIndexFromFile(embedDBState* state) {
     id_t logicalIndexPageId = 0;
     id_t maxLogicalIndexPageId = 0;
     id_t physicalIndexPageId = 0;
@@ -1086,8 +1479,8 @@ int8_t embedDBInitIndexFromFile(embedDBState *state) {
     int8_t moreToRead = !(readIndexPage(state, physicalIndexPageId));
 
     bool haveWrappedInMemory = false;
-    int count = 0;
-    void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_INDEX_READ_BUFFER;
+    id_t count = 0;
+    void* buffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_INDEX_READ_BUFFER;
 
     while (moreToRead && count < state->numIndexPages) {
         memcpy(&logicalIndexPageId, buffer, sizeof(id_t));
@@ -1117,7 +1510,7 @@ int8_t embedDBInitIndexFromFile(embedDBState *state) {
     return 0;
 }
 
-int8_t embedDBInitVarData(embedDBState *state) {
+int8_t embedDBInitVarData(embedDBState* state) {
     // Initialize variable data output buffer
     initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
 
@@ -1145,7 +1538,7 @@ int8_t embedDBInitVarData(embedDBState *state) {
     return 0;
 }
 
-int8_t embedDBInitVarDataFromFile(embedDBState *state) {
+int8_t embedDBInitVarDataFromFile(embedDBState* state) {
     id_t logicalVariablePageId = 0;
     id_t maxLogicalVariablePageId = 0;
     id_t physicalVariablePageId = 0;
@@ -1153,7 +1546,7 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
     count_t blockSize = state->eraseSizeInPages;
     bool validData = false;
     bool hasData = false;
-    void *buffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
+    void* buffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
 
     /* This will equal 0 if there are no pages to read */
     int8_t moreToRead = !(readVariablePage(state, physicalVariablePageId));
@@ -1166,7 +1559,7 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
         if (validData) {
             uint64_t largestVarRecordId = 0;
             /* Fetch the largest key value for which we have data on this page */
-            memcpy(&largestVarRecordId, (int8_t *)buffer + sizeof(id_t), state->keySize);
+            memcpy(&largestVarRecordId, (int8_t*)buffer + sizeof(id_t), state->keySize);
             /*
              * Since 0 is a valid first page and a valid record key, we may have a case where this data is valid.
              * So we go to the next page to check if it is valid as well.
@@ -1248,14 +1641,14 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
 
     /* If the smallest varPageId is 0, nothing was ever overwritten, so we have all the data */
     if (minVarPageId == 0) {
-        void *dataBuffer;
+        void* dataBuffer;
         /* Using record level consistency where nothing was written to permanent storage yet but  */
         if (EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters) && state->nextDataPageId == 0) {
             /* check the buffer for records  */
-            dataBuffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_WRITE_BUFFER;
+            dataBuffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_WRITE_BUFFER;
         } else {
             /* read page with smallest data we still have */
-            dataBuffer = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+            dataBuffer = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
             readResult = readPage(state, state->minDataPageId % state->numDataPages);
             if (readResult != 0) {
 #ifdef PRINT_ERRORS
@@ -1271,7 +1664,7 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
         state->minVarRecordId = minKey;
     } else {
         /* We lose some records, but know for sure we have all records larger than this*/
-        memcpy(&(state->minVarRecordId), (int8_t *)buffer + sizeof(id_t), state->keySize);
+        memcpy(&(state->minVarRecordId), (int8_t*)buffer + sizeof(id_t), state->keySize);
         state->minVarRecordId++;
     }
 
@@ -1285,12 +1678,20 @@ int8_t embedDBInitVarDataFromFile(embedDBState *state) {
  * @brief   Prints the initialization stats of the given embedDB state
  * @param   state   embedDB state structure
  */
-void embedDBPrintInit(embedDBState *state) {
+void embedDBPrintInit(embedDBState* state) {
+#ifndef EMBEDDB_NO_STDIO
     printf("EmbedDB State Initialization Stats:\n");
-    printf("Buffer size: %d  Page size: %d\n", state->bufferSizeInBlocks, state->pageSize);
-    printf("Key size: %d Data size: %d %sRecord size: %d\n", state->keySize, state->dataSize, EMBEDDB_USING_VDATA(state->parameters) ? "Variable data pointer size: 4 " : "", state->recordSize);
-    printf("Use index: %d  Max/min: %d Sum: %d Bmap: %d\n", EMBEDDB_USING_INDEX(state->parameters), EMBEDDB_USING_MAX_MIN(state->parameters), EMBEDDB_USING_SUM(state->parameters), EMBEDDB_USING_BMAP(state->parameters));
-    printf("Header size: %d  Records per page: %d\n", state->headerSize, state->maxRecordsPerPage);
+    printf("Buffer size: %d  Page size: %u\n", (int)state->bufferSizeInBlocks, (unsigned)state->pageSize);
+    printf("Key size: %u Data size: %u %sRecord size: %u\n", (unsigned)state->keySize, (unsigned)state->dataSize,
+           EMBEDDB_USING_VDATA(state->parameters) ? "Variable data pointer size: 4 " : "", (unsigned)state->recordSize);
+    printf("Use index: %d  Max/min: %d Sum: %d Bmap: %d CRC: %d\n",
+           EMBEDDB_USING_INDEX(state->parameters), EMBEDDB_USING_MAX_MIN(state->parameters),
+           EMBEDDB_USING_SUM(state->parameters), EMBEDDB_USING_BMAP(state->parameters),
+           EMBEDDB_USING_CRC(state->parameters));
+    printf("Header size: %u  Records per page: %u\n", (unsigned)state->headerSize, (unsigned)state->maxRecordsPerPage);
+#else
+    (void)state;
+#endif
 }
 
 /**
@@ -1299,7 +1700,7 @@ void embedDBPrintInit(embedDBState *state) {
  * @param	buffer	Pointer to in-memory buffer holding node
  * @return	Returns slope estimate float
  */
-float embedDBCalculateSlope(embedDBState *state, void *buffer) {
+float embedDBCalculateSlope(embedDBState* state, void* buffer) {
     // simplistic slope calculation where the first two entries are used, should be improved
 
     uint32_t slopeX1, slopeX2;
@@ -1315,8 +1716,8 @@ float embedDBCalculateSlope(embedDBState *state, void *buffer) {
         }
 
         // convert to keys
-        memcpy(&slopeY1, ((int8_t *)buffer + state->headerSize + state->recordSize * slopeX1), state->keySize);
-        memcpy(&slopeY2, ((int8_t *)buffer + state->headerSize + state->recordSize * slopeX2), state->keySize);
+        memcpy(&slopeY1, ((int8_t*)buffer + state->headerSize + state->recordSize * slopeX1), state->keySize);
+        memcpy(&slopeY2, ((int8_t*)buffer + state->headerSize + state->recordSize * slopeX2), state->keySize);
 
         // return slope of keys
         return (float)(slopeY2 - slopeY1) / (float)(slopeX2 - slopeX1);
@@ -1329,8 +1730,8 @@ float embedDBCalculateSlope(embedDBState *state, void *buffer) {
         }
 
         // convert to keys
-        memcpy(&slopeY1, ((int8_t *)buffer + state->headerSize + state->recordSize * slopeX1), state->keySize);
-        memcpy(&slopeY2, ((int8_t *)buffer + state->headerSize + state->recordSize * slopeX2), state->keySize);
+        memcpy(&slopeY1, ((int8_t*)buffer + state->headerSize + state->recordSize * slopeX1), state->keySize);
+        memcpy(&slopeY2, ((int8_t*)buffer + state->headerSize + state->recordSize * slopeX2), state->keySize);
 
         // return slope of keys
         return (float)(slopeY2 - slopeY1) / (float)(slopeX2 - slopeX1);
@@ -1342,77 +1743,57 @@ float embedDBCalculateSlope(embedDBState *state, void *buffer) {
  * @param	state	embedDB algorithm state structure
  * @return	Returns max error integer.
  */
-int32_t getMaxError(embedDBState *state, void *buffer) {
+int32_t getMaxError(embedDBState* state, void* buffer) {
+    count_t recCount = EMBEDDB_GET_COUNT(buffer);
+    if (recCount <= 1U) {
+        return 0;
+    }
+
+    float slope = embedDBCalculateSlope(state, buffer);
+    if (slope <= 0.0f) {
+        return state->maxRecordsPerPage;
+    }
+
+    int32_t maxError = 0;
     if (state->keySize <= 4) {
-        int32_t maxError = 0, currentError;
         uint32_t minKey = 0, currentKey = 0;
         memcpy(&minKey, embedDBGetMinKey(state, buffer), state->keySize);
 
-        // get slope of keys within page
-        float slope = embedDBCalculateSlope(state, buffer);
-
-        for (int i = 0; i < state->maxRecordsPerPage; i++) {
-            // loop all keys in page
-            memcpy(&currentKey, ((int8_t *)buffer + state->headerSize + state->recordSize * i), state->keySize);
-
-            // make currentKey value relative to current page
+        for (count_t i = 0; i < recCount; i++) {
+            memcpy(&currentKey, ((int8_t*)buffer + state->headerSize + (size_t)state->recordSize * i), state->keySize);
             currentKey = currentKey - minKey;
-
-            // Guard against integer underflow
-            if ((currentKey / slope) >= i) {
-                currentError = (currentKey / slope) - i;
-            } else {
-                currentError = i - (currentKey / slope);
-            }
+            float est = (float)currentKey / slope;
+            int32_t currentError = (est >= (float)i) ? (int32_t)(est - (float)i) : (int32_t)((float)i - est);
             if (currentError > maxError) {
                 maxError = currentError;
             }
         }
-
-        if (maxError > state->maxRecordsPerPage) {
-            return state->maxRecordsPerPage;
-        }
-
-        return maxError;
     } else {
-        int32_t maxError = 0, currentError;
         uint64_t currentKey = 0, minKey = 0;
         memcpy(&minKey, embedDBGetMinKey(state, buffer), state->keySize);
 
-        // get slope of keys within page
-        float slope = embedDBCalculateSlope(state, state->buffer);  // this is incorrect, should be buffer. TODO: fix
-
-        for (int i = 0; i < state->maxRecordsPerPage; i++) {
-            // loop all keys in page
-            memcpy(&currentKey, ((int8_t *)buffer + state->headerSize + state->recordSize * i), state->keySize);
-
-            // make currentKey value relative to current page
+        for (count_t i = 0; i < recCount; i++) {
+            memcpy(&currentKey, ((int8_t*)buffer + state->headerSize + (size_t)state->recordSize * i), state->keySize);
             currentKey = currentKey - minKey;
-
-            // Guard against integer underflow
-            if ((currentKey / slope) >= i) {
-                currentError = (currentKey / slope) - i;
-            } else {
-                currentError = i - (currentKey / slope);
-            }
+            float est = (float)currentKey / slope;
+            int32_t currentError = (est >= (float)i) ? (int32_t)(est - (float)i) : (int32_t)((float)i - est);
             if (currentError > maxError) {
                 maxError = currentError;
             }
         }
-
-        if (maxError > state->maxRecordsPerPage) {
-            return state->maxRecordsPerPage;
-        }
-
-        return maxError;
     }
+
+    if (maxError > (int32_t)state->maxRecordsPerPage) {
+        return (int32_t)state->maxRecordsPerPage;
+    }
+    return maxError;
 }
 
 /**
  * @brief	Adds an entry for the current page into the search structure
  * @param	state	embedDB algorithm state structure
  */
-void indexPage(embedDBState *state, uint32_t pageNumber) {
+void indexPage(embedDBState* state, uint32_t pageNumber) {
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         splineAdd(state->spl, embedDBGetMinKey(state, state->buffer), pageNumber);
     }
@@ -1425,24 +1806,39 @@ void indexPage(embedDBState *state, uint32_t pageNumber) {
  * @param	data	Data for record
  * @return	Return 0 if success. Non-zero value if error.
  */
-int8_t embedDBPut(embedDBState *state, void *key, void *data) {
-    /* Copy record into block */
+int8_t embedDBPut(embedDBState* state, void* key, void* data) {
+    if (state == NULL || key == NULL || data == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
 
+    /* O(1) monotonic order check using RAM-cached lastKey (eliminates redundant disk read on count == 0) */
     count_t count = EMBEDDB_GET_COUNT(state->buffer);
-    if (state->nextDataPageId > 0 || count > 0) {
-        void *previousKey = NULL;
-        if (count == 0) {
-            readPage(state, (state->nextDataPageId - 1) % state->numDataPages);
-            previousKey = ((int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER) +
-                          (state->recordSize * (state->maxRecordsPerPage - 1)) + state->headerSize;
-        } else {
-            previousKey = (int8_t *)state->buffer + (state->recordSize * (count - 1)) + state->headerSize;
-        }
-        if (state->compareKey(key, previousKey) != 1) {
+    if (state->hasLastKey != 0U) {
+        if (state->compareKey(key, state->lastKey) != 1) {
 #ifdef PRINT_ERRORS
             printf("Keys must be strictly ascending order. Insert Failed.\n");
 #endif
-            return 1;
+            return EMBEDDB_ERR_ORDER;
+        }
+    } else if (state->nextDataPageId > state->minDataPageId || count > 0) {
+        void* previousKey = NULL;
+        if (count == 0) {
+            if (readPage(state, (state->nextDataPageId - 1) % state->numDataPages) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
+            void* prevBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+            count_t prevCount = EMBEDDB_GET_COUNT(prevBuf);
+            if (prevCount > 0) {
+                previousKey = (int8_t*)prevBuf + (size_t)state->recordSize * (prevCount - 1U) + state->headerSize;
+            }
+        } else {
+            previousKey = (int8_t*)state->buffer + (size_t)state->recordSize * (count - 1U) + state->headerSize;
+        }
+        if (previousKey != NULL && state->compareKey(key, previousKey) != 1) {
+#ifdef PRINT_ERRORS
+            printf("Keys must be strictly ascending order. Insert Failed.\n");
+#endif
+            return EMBEDDB_ERR_ORDER;
         }
     }
 
@@ -1451,30 +1847,35 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
     if (count >= state->maxRecordsPerPage) {
         // As the first buffer is the data write buffer, no manipulation is required
         id_t pageNum = writePage(state, state->buffer);
+        if (pageNum == EMBEDDB_INVALID_PAGE_ID) {
+            return EMBEDDB_ERR_IO;
+        }
 
         indexPage(state, pageNum);
 
         /* Save record in index file */
         if (state->indexFile != NULL) {
-            void *buf = (int8_t *)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
+            void* buf = (int8_t*)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
             count_t idxcount = EMBEDDB_GET_COUNT(buf);
             if (idxcount >= state->maxIdxRecordsPerPage) {
                 /* Save index page */
-                writeIndexPage(state, buf);
+                if (writeIndexPage(state, buf) == EMBEDDB_INVALID_PAGE_ID) {
+                    return EMBEDDB_ERR_IO;
+                }
 
                 idxcount = 0;
                 initBufferPage(state, EMBEDDB_INDEX_WRITE_BUFFER);
 
                 /* Add page id to minimum value spot in page */
-                id_t *ptr = (id_t *)((int8_t *)buf + 8);
+                id_t* ptr = (id_t*)((int8_t*)buf + 8);
                 *ptr = pageNum;
             }
 
             EMBEDDB_INC_COUNT(buf);
 
             /* Copy record onto index page */
-            void *bm = EMBEDDB_GET_BITMAP(state->buffer);
-            memcpy((void *)((int8_t *)buf + EMBEDDB_IDX_HEADER_SIZE + state->bitmapSize * idxcount), bm, state->bitmapSize);
+            void* bm = EMBEDDB_GET_BITMAP_STATE(state->buffer, state);
+            memcpy((void*)((int8_t*)buf + EMBEDDB_IDX_HEADER_SIZE + (size_t)state->bitmapSize * idxcount), bm, state->bitmapSize);
         }
 
         updateMaximumError(state, state->buffer);
@@ -1485,8 +1886,8 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
     }
 
     /* Copy record onto page */
-    memcpy((int8_t *)state->buffer + (state->recordSize * count) + state->headerSize, key, state->keySize);
-    memcpy((int8_t *)state->buffer + (state->recordSize * count) + state->headerSize + state->keySize, data, state->dataSize);
+    memcpy((int8_t*)state->buffer + (state->recordSize * count) + state->headerSize, key, state->keySize);
+    memcpy((int8_t*)state->buffer + (state->recordSize * count) + state->headerSize + state->keySize, data, state->dataSize);
 
     /* Copy variable data offset if using variable data*/
     if (EMBEDDB_USING_VDATA(state->parameters)) {
@@ -1496,7 +1897,7 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
         } else {
             dataLocation = EMBEDDB_NO_VAR_DATA;
         }
-        memcpy((int8_t *)state->buffer + (state->recordSize * count) + state->headerSize + state->keySize + state->dataSize, &dataLocation, sizeof(uint32_t));
+        memcpy((int8_t*)state->buffer + (state->recordSize * count) + state->headerSize + state->keySize + state->dataSize, &dataLocation, sizeof(uint32_t));
     }
 
     /* Update count */
@@ -1504,7 +1905,7 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
 
     if (EMBEDDB_USING_MAX_MIN(state->parameters)) {
         /* Update MIN/MAX */
-        void *ptr;
+        void* ptr;
         if (count != 0) {
             /* Since keys are inserted in ascending order, every insert will
              * update max. Min will never change after first record. */
@@ -1519,7 +1920,7 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
                 memcpy(ptr, data, state->dataSize);
         } else {
             /* First record inserted */
-            ptr = EMBEDDB_GET_MIN_KEY(state->buffer);
+            ptr = EMBEDDB_GET_MIN_KEY(state->buffer, state);
             memcpy(ptr, key, state->keySize);
             ptr = EMBEDDB_GET_MAX_KEY(state->buffer, state);
             memcpy(ptr, key, state->keySize);
@@ -1533,27 +1934,46 @@ int8_t embedDBPut(embedDBState *state, void *key, void *data) {
 
     if (EMBEDDB_USING_BMAP(state->parameters)) {
         /* Update bitmap */
-        char *bm = (char *)EMBEDDB_GET_BITMAP(state->buffer);
+        char* bm = (char*)EMBEDDB_GET_BITMAP_STATE(state->buffer, state);
         state->updateBitmap(data, bm);
     }
 
-    /* If using record level consistency, we need to immediately write the updated page to storage */
+    /* If using record level consistency, immediately write the updated page to storage */
     if (EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) {
         /* Need to move record level consistency pointers if on a block boundary */
         if (wrotePage && state->nextDataPageId % state->eraseSizeInPages == 0) {
             /* move record-level consistency blocks */
-            shiftRecordLevelConsistencyBlocks(state);
+            if (shiftRecordLevelConsistencyBlocks(state) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
         }
-        return writeTemporaryPage(state, state->buffer);
+        int8_t tmpRes = writeTemporaryPage(state, state->buffer);
+        if (tmpRes != 0) {
+            return tmpRes;
+        }
+        memcpy(state->lastKey, key, state->keySize);
+        state->hasLastKey = 1;
+        state->totalRecords++;
+        return 0;
     }
-    if (state->rules != NULL && state->rules[0] != NULL) {
+
+    memcpy(state->lastKey, key, state->keySize);
+    state->hasLastKey = 1;
+    state->totalRecords++;
+
+    if (state->onInsert != NULL) {
+        state->onInsert(state, key, data);
+    }
+#ifndef EMBEDDB_DISABLE_ACTIVE_RULES
+    else if (state->rules != NULL && state->rules[0] != NULL) {
         executeRules(state, key, data);
     }
+#endif
 
     return 0;
 }
 
-int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state) {
+int8_t shiftRecordLevelConsistencyBlocks(embedDBState* state) {
     /* erase the record-level consistency blocks */
 
     /* TODO: Likely an optimisation here where we don't always need to erase the second block, but that will make this algorithm more complicated and the savings could be minimal */
@@ -1563,6 +1983,11 @@ int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state) {
 
     /* if we have wrapped, we need to erase an additional block as the block we are shifting into is not empty */
     bool haveWrapped = (state->minDataPageId % state->numDataPages) == ((state->rlcPhysicalStartingPage + numRecordLevelConsistencyPages) % state->numDataPages);
+    uint64_t wrappedErasedRecs = 0;
+    if (haveWrapped) {
+        id_t wrappedPhys = state->minDataPageId % state->numDataPages;
+        wrappedErasedRecs = embeddb_count_block_records(state, wrappedPhys);
+    }
     uint32_t numBlocksToErase = haveWrapped ? 2 : 3;
 
     /* Erase pages to make space for new data */
@@ -1575,6 +2000,7 @@ int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state) {
 #endif
             return -1;
         }
+        invalidate_data_cache_range(state, eraseStartingPage, state->eraseSizeInPages);
         eraseStartingPage = eraseEndingPage % state->numDataPages;
     }
 
@@ -1583,9 +2009,10 @@ int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state) {
         /* Flag the pages as usable to EmbedDB */
         state->numAvailDataPages += state->eraseSizeInPages;
         state->minDataPageId += state->eraseSizeInPages;
+        state->totalRecords = (state->totalRecords > wrappedErasedRecs) ? (state->totalRecords - wrappedErasedRecs) : 0ULL;
 
         /* remove any spline points related to these pages */
-        if (!EMBEDDB_DISABLED_SPLINE_CLEAN(state->parameters)) {
+        if (!EMBEDDB_DISABLED_SPLINE_CLEAN(state->parameters) && state->spl != NULL) {
             cleanSpline(state, state->minDataPageId);
         }
     }
@@ -1597,7 +2024,7 @@ int8_t shiftRecordLevelConsistencyBlocks(embedDBState *state) {
     return 0;
 }
 
-void updateMaximumError(embedDBState *state, void *buffer) {
+void updateMaximumError(embedDBState* state, void* buffer) {
     // Calculate error within the page
     int32_t maxError = getMaxError(state, buffer);
     if (state->maxError < maxError) {
@@ -1614,7 +2041,7 @@ void updateMaximumError(embedDBState *state, void *buffer) {
  * @param	length			Length of the variable length data in bytes
  * @return	Return 0 if success. Non-zero value if error.
  */
-int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableData, uint32_t length) {
+int8_t embedDBPutVar(embedDBState* state, void* key, void* data, void* variableData, uint32_t length) {
     if (!EMBEDDB_USING_VDATA(state->parameters)) {
 #ifdef PRINT_ERRORS
         printf("Error: Can't insert variable data because it is not enabled\n");
@@ -1628,8 +2055,9 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
      * Check that there is enough space remaining in this page to start the insert of the variable
      * data here and if the data page will be written in embedDBGet
      */
-    void *buf = (int8_t *)state->buffer + state->pageSize * (EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
-    if (state->currentVarLoc % state->pageSize > state->pageSize - 4 || (!(EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) && EMBEDDB_GET_COUNT(state->buffer) >= state->maxRecordsPerPage)) {
+    void* buf = (int8_t*)state->buffer + state->pageSize * (EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
+    if (state->currentVarLoc % state->pageSize > (uint32_t)(state->pageSize - 4U) ||
+        (!(EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) && EMBEDDB_GET_COUNT(state->buffer) >= state->maxRecordsPerPage)) {
         writeVariablePage(state, buf);
         initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
         // Move data writing location to the beginning of the next page, leaving the room for the header
@@ -1654,10 +2082,10 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
     }
 
     // Update the header to include the maximum key value stored on this page
-    memcpy((int8_t *)buf + sizeof(id_t), key, state->keySize);
+    memcpy((int8_t*)buf + sizeof(id_t), key, state->keySize);
 
     // Write the length of the data item into the buffer
-    memcpy((uint8_t *)buf + state->currentVarLoc % state->pageSize, &length, sizeof(uint32_t));
+    memcpy((uint8_t*)buf + state->currentVarLoc % state->pageSize, &length, sizeof(uint32_t));
     state->currentVarLoc += 4;
 
     // Check if we need to write after doing that
@@ -1666,15 +2094,15 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
         initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
 
         // Update the header to include the maximum key value stored on this page
-        memcpy((int8_t *)buf + sizeof(id_t), key, state->keySize);
+        memcpy((int8_t*)buf + sizeof(id_t), key, state->keySize);
         state->currentVarLoc += state->variableDataHeaderSize;
     }
 
     int amtWritten = 0;
     while (length > 0) {
         // Copy data into the buffer. Write the min of the space left in this page and the remaining length of the data
-        uint16_t amtToWrite = min(state->pageSize - state->currentVarLoc % state->pageSize, length);
-        memcpy((uint8_t *)buf + (state->currentVarLoc % state->pageSize), (uint8_t *)variableData + amtWritten, amtToWrite);
+        uint16_t amtToWrite = EMBEDDB_MIN(state->pageSize - state->currentVarLoc % state->pageSize, length);
+        memcpy((uint8_t*)buf + (state->currentVarLoc % state->pageSize), (uint8_t*)variableData + amtWritten, amtToWrite);
         length -= amtToWrite;
         amtWritten += amtToWrite;
         state->currentVarLoc += amtToWrite;
@@ -1685,7 +2113,7 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
             initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
 
             // Update the header to include the maximum key value stored on this page and account for page number
-            memcpy((int8_t *)buf + sizeof(id_t), key, state->keySize);
+            memcpy((int8_t*)buf + sizeof(id_t), key, state->keySize);
             state->currentVarLoc += state->variableDataHeaderSize;
         }
     }
@@ -1703,16 +2131,24 @@ int8_t embedDBPutVar(embedDBState *state, void *key, void *data, void *variableD
  * @param	buffer	Pointer to in-memory buffer holding node
  * @param	key		Key for record
  */
-int16_t embedDBEstimateKeyLocation(embedDBState *state, void *buffer, void *key) {
-    // get slope to use for linear estimation of key location
-    // return estimated location of the key
+int16_t embedDBEstimateKeyLocation(embedDBState* state, void* buffer, void* key) {
     float slope = embedDBCalculateSlope(state, buffer);
+    if (slope <= 0.0f) {
+        return 0;
+    }
 
     uint64_t minKey = 0, thisKey = 0;
     memcpy(&minKey, embedDBGetMinKey(state, buffer), state->keySize);
     memcpy(&thisKey, key, state->keySize);
+    if (thisKey < minKey) {
+        return 0;
+    }
 
-    return (thisKey - minKey) / slope;
+    float est = (float)(thisKey - minKey) / slope;
+    if (est > (float)INT16_MAX) {
+        return INT16_MAX;
+    }
+    return (int16_t)est;
 }
 
 /**
@@ -1722,43 +2158,32 @@ int16_t embedDBEstimateKeyLocation(embedDBState *state, void *buffer, void *key)
  * @param	key		Key for record
  * @param	range	1 if range query so return pointer to first record <= key, 0 if exact query so much return first exact match record
  */
-id_t embedDBSearchNode(embedDBState *state, void *buffer, void *key, int8_t range) {
-    int16_t first, last, middle, count;
-    int8_t compare;
-    void *mkey;
-
-    count = EMBEDDB_GET_COUNT(buffer);
-    middle = embedDBEstimateKeyLocation(state, buffer, key);
-
-    // check that maxError was calculated and middle is valid (searches full node otherwise)
-    if (state->maxError == -1 || middle >= count || middle <= 0) {
-        first = 0;
-        last = count - 1;
-        middle = (first + last) / 2;
-    } else {
-        first = 0;
-        last = count - 1;
+id_t embedDBSearchNode(embedDBState* state, void* buffer, void* key, int8_t range) {
+    int32_t count = (int32_t)EMBEDDB_GET_COUNT(buffer);
+    if (count <= 0) {
+        return EMBEDDB_INVALID_PAGE_ID;
     }
 
-    if (middle > last) {
-        middle = last;
-    }
+    int32_t first = 0;
+    int32_t last = count - 1;
+    int32_t middle = first + (last - first) / 2;
 
     while (first <= last) {
-        mkey = (int8_t *)buffer + state->headerSize + (state->recordSize * middle);
-        compare = state->compareKey(mkey, key);
+        void* mkey = (int8_t*)buffer + state->headerSize + ((size_t)state->recordSize * (size_t)middle);
+        int8_t compare = state->compareKey(mkey, key);
         if (compare < 0) {
             first = middle + 1;
         } else if (compare == 0) {
-            return middle;
+            return (id_t)middle;
         } else {
             last = middle - 1;
         }
-        middle = (first + last) / 2;
+        middle = first + (last - first) / 2;
     }
-    if (range)
-        return middle;
-    return -1;
+    if (range) {
+        return (id_t)middle;
+    }
+    return EMBEDDB_INVALID_PAGE_ID;
 }
 
 /**
@@ -1774,28 +2199,26 @@ id_t embedDBSearchNode(embedDBState *state, void *buffer, void *key, int8_t rang
  * @param 	high		Uper bound for the page the record could be found on
  * @return	Return 0 if success. Non-zero value if error.
  */
-int8_t linearSearch(embedDBState *state, void *buf, void *key, int32_t pageId, int32_t low, int32_t high) {
-    int32_t pageError = 0;
+int8_t linearSearch(embedDBState* state, void* buf, void* key, int32_t pageId, int32_t low, int32_t high) {
     int32_t physPageId;
     while (1) {
-        /* Move logical page number to physical page id based on location of first data page */
-        physPageId = pageId % state->numDataPages;
-
-        if (pageId > high || pageId < low || low > high || pageId < state->minDataPageId || pageId >= state->nextDataPageId) {
+        if (pageId < 0 || pageId > high || pageId < low || low > high ||
+            (id_t)pageId < state->minDataPageId || (id_t)pageId >= state->nextDataPageId) {
             return -1;
         }
 
+        /* Move logical page number to physical page id based on location of first data page */
+        physPageId = (int32_t)((id_t)pageId % state->numDataPages);
+
         /* Read page into buffer. If 0 not returned, there was an error */
-        if (readPage(state, physPageId) != 0) {
+        if (readPage(state, (id_t)physPageId) != 0) {
             return -1;
         }
 
         if (state->compareKey(key, embedDBGetMinKey(state, buf)) < 0) { /* Key is less than smallest record in block. */
             high = --pageId;
-            pageError++;
         } else if (state->compareKey(key, embedDBGetMaxKey(state, buf)) > 0) { /* Key is larger than largest record in block. */
             low = ++pageId;
-            pageError++;
         } else {
             /* Found correct block */
             return 0;
@@ -1803,33 +2226,42 @@ int8_t linearSearch(embedDBState *state, void *buf, void *key, int32_t pageId, i
     }
 }
 
-int8_t binarySearch(embedDBState *state, void *buffer, void *key) {
-    uint32_t first = state->minDataPageId, last = state->nextDataPageId - 1;
-    uint32_t pageId = (first + last) / 2;
-    while (1) {
-        /* Read page into buffer */
-        if (readPage(state, pageId % state->numDataPages) != 0)
-            return -1;
+int8_t binarySearch(embedDBState* state, void* buffer, void* key) {
+    if (state->nextDataPageId <= state->minDataPageId) {
+        return -1;
+    }
 
-        if (first >= last)
-            break;
+    uint32_t first = state->minDataPageId;
+    uint32_t last = state->nextDataPageId - 1U;
+    while (first <= last) {
+        uint32_t pageId = first + (last - first) / 2U;
+
+        /* Read page into buffer */
+        if (readPage(state, pageId % state->numDataPages) != 0) {
+            return -1;
+        }
 
         if (state->compareKey(key, embedDBGetMinKey(state, buffer)) < 0) {
             /* Key is less than smallest record in block. */
-            last = pageId - 1;
-            pageId = (first + last) / 2;
+            if (pageId == first) {
+                return -1;
+            }
+            last = pageId - 1U;
         } else if (state->compareKey(key, embedDBGetMaxKey(state, buffer)) > 0) {
             /* Key is larger than largest record in block. */
-            first = pageId + 1;
-            pageId = (first + last) / 2;
+            if (pageId == last) {
+                return -1;
+            }
+            first = pageId + 1U;
         } else {
             /* Found correct block */
             return 0;
         }
     }
+    return -1;
 }
 
-int8_t splineSearch(embedDBState *state, void *buffer, void *key) {
+int8_t splineSearch(embedDBState* state, void* buffer, void* key) {
     /* Spline search */
     uint32_t location, lowbound, highbound;
     splineFind(state->spl, key, state->compareKey, &location, &lowbound, &highbound);
@@ -1867,18 +2299,17 @@ int8_t splineSearch(embedDBState *state, void *buffer, void *key) {
  * @param	data	Pre-allocated memory to copy data for record
  * @return	Return non-negative integer representing offset if success. Non-zero value if error.
  */
-int8_t searchBuffer(embedDBState *state, void *buffer, void *key, void *data) {
+static int32_t searchBuffer(embedDBState* state, void* buffer, void* key, void* data) {
     // return -1 if there is nothing in the buffer
     if (EMBEDDB_GET_COUNT(buffer) == 0) {
         return NO_RECORD_FOUND;
     }
     // find index of record inside of the write buffer
     id_t nextId = embedDBSearchNode(state, buffer, key, 0);
-    // return 0 if found
-    if (nextId != NO_RECORD_FOUND) {
+    if (nextId != EMBEDDB_INVALID_PAGE_ID) {
         // Key found
-        memcpy(data, (void *)((int8_t *)buffer + state->headerSize + state->recordSize * nextId + state->keySize), state->dataSize);
-        return nextId;
+        memcpy(data, (void*)((int8_t*)buffer + state->headerSize + (size_t)state->recordSize * nextId + state->keySize), state->dataSize);
+        return (int32_t)nextId;
     }
     // Key not found
     return NO_RECORD_FOUND;
@@ -1891,37 +2322,33 @@ int8_t searchBuffer(embedDBState *state, void *buffer, void *key, void *data) {
  * @param	state	embedDB algorithm state structure
  * @param	key		Key for record
  * @param	data	Pre-allocated memory to copy data for record
- * @return	Return 0 if success. Returns -2 if requested key is less than the minimum stored key. Non-zero value if error.
+ * @return	Return 0 if success. Non-zero value if error.
  */
-int8_t embedDBGet(embedDBState *state, void *key, void *data) {
-    void *outputBuffer = state->buffer;
-    if (state->nextDataPageId == 0) {
-        int8_t success = searchBuffer(state, outputBuffer, key, data);
+int8_t embedDBGet(embedDBState* state, void* key, void* data) {
+    if (state == NULL || key == NULL || data == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+
+    void* outputBuffer = state->buffer;
+    if (state->nextDataPageId <= state->minDataPageId) {
+        int32_t success = searchBuffer(state, outputBuffer, key, data);
         if (success != NO_RECORD_FOUND) {
             return 0;
         }
         return -1;
     }
 
-    uint64_t thisKey = 0;
-    memcpy(&thisKey, key, state->keySize);
-
-    void *buf = (int8_t *)state->buffer + state->pageSize;
-    int16_t numReads = 0;
+    void* buf = (int8_t*)state->buffer + state->pageSize;
 
     // if write buffer is not empty
     if ((EMBEDDB_GET_COUNT(outputBuffer) != 0)) {
-        // get the max/min key from output buffer
-        uint64_t bufMaxKey = 0;
-        uint64_t bufMinKey = 0;
-        memcpy(&bufMaxKey, embedDBGetMaxKey(state, outputBuffer), state->keySize);
-        memcpy(&bufMinKey, embedDBGetMinKey(state, outputBuffer), state->keySize);
-
-        // return -1 if key is not in buffer
-        if (thisKey > bufMaxKey) return -1;
+        // return -1 if key > buffer's max
+        if (state->compareKey(key, embedDBGetMaxKey(state, outputBuffer)) > 0) {
+            return -1;
+        }
 
         // if key >= buffer's min, check buffer
-        if (thisKey >= bufMinKey) {
+        if (state->compareKey(key, embedDBGetMinKey(state, outputBuffer)) >= 0) {
             return (searchBuffer(state, outputBuffer, key, data) != NO_RECORD_FOUND) ? 0 : NO_RECORD_FOUND;
         }
     }
@@ -1944,9 +2371,9 @@ int8_t embedDBGet(embedDBState *state, void *key, void *data) {
 
     id_t nextId = embedDBSearchNode(state, buf, key, 0);
 
-    if (nextId != -1) {
+    if (nextId != EMBEDDB_INVALID_PAGE_ID) {
         /* Key found */
-        memcpy(data, (void *)((int8_t *)buf + state->headerSize + state->recordSize * nextId + state->keySize), state->dataSize);
+        memcpy(data, (void*)((int8_t*)buf + state->headerSize + (size_t)state->recordSize * nextId + state->keySize), state->dataSize);
         return 0;
     }
     // Key not found
@@ -1964,17 +2391,17 @@ int8_t embedDBGet(embedDBState *state, void *key, void *data) {
  * 			-1 : Error reading file or failed memory allocation
  * 			1  : Variable data was deleted to make room for newer data
  */
-int8_t embedDBGetVar(embedDBState *state, void *key, void *data, embedDBVarDataStream **varData) {
+int8_t embedDBGetVar(embedDBState* state, void* key, void* data, embedDBVarDataStream** varData) {
     if (!EMBEDDB_USING_VDATA(state->parameters)) {
 #ifdef PRINT_ERRORS
         printf("ERROR: embedDBGetVar called when not using variable data\n");
 #endif
         return 0;
     }
-    void *outputBuffer = (int8_t *)state->buffer;
+    void* outputBuffer = (int8_t*)state->buffer;
 
     // search output buffer for record, mem copy fixed record into data
-    int8_t recordNum = searchBuffer(state, outputBuffer, key, data);
+    int32_t recordNum = searchBuffer(state, outputBuffer, key, data);
 
     // if there are records found in the output buffer
     if (recordNum != NO_RECORD_FOUND) {
@@ -1985,14 +2412,18 @@ int8_t embedDBGetVar(embedDBState *state, void *key, void *data, embedDBVarDataS
         // else if there are records in the file system, mem cpy fixed record into data
     } else if (embedDBGet(state, key, data) == RECORD_FOUND) {
         // get pointer from the read buffer
-        void *buf = (int8_t *)state->buffer + (state->pageSize * EMBEDDB_DATA_READ_BUFFER);
+        void* buf = (int8_t*)state->buffer + (state->pageSize * EMBEDDB_DATA_READ_BUFFER);
         // retrieve offset
-        recordNum = embedDBSearchNode(state, buf, key, 0);
+        id_t foundId = embedDBSearchNode(state, buf, key, 0);
+        if (foundId == EMBEDDB_INVALID_PAGE_ID) {
+            return NO_RECORD_FOUND;
+        }
+        recordNum = (int32_t)foundId;
     } else {
         return NO_RECORD_FOUND;
     }
 
-    int8_t setupResult = embedDBSetupVarDataStream(state, key, varData, recordNum);
+    int8_t setupResult = embedDBSetupVarDataStream(state, key, varData, (id_t)recordNum);
 
     switch (setupResult) {
         case 0:
@@ -2013,14 +2444,18 @@ int8_t embedDBGetVar(embedDBState *state, void *key, void *data, embedDBVarDataS
  * @param	state	embedDB algorithm state structure
  * @param	it		embedDB iterator state structure
  */
-void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
+void embedDBInitIterator(embedDBState* state, embedDBIterator* it) {
     /* Build query bitmap (if used) */
     it->queryBitmap = NULL;
+    it->allocator = state->allocator;
     if (EMBEDDB_USING_BMAP(state->parameters)) {
         /* Verify that bitmap index is useful (must have set either min or max data value) */
         if (it->minData != NULL || it->maxData != NULL) {
-            it->queryBitmap = calloc(1, state->bitmapSize);
-            state->buildBitmapFromRange(it->minData, it->maxData, it->queryBitmap);
+            it->queryBitmap = embeddb_alloc(state->allocator, (size_t)state->bitmapSize);
+            if (it->queryBitmap != NULL) {
+                memset(it->queryBitmap, 0, (size_t)state->bitmapSize);
+                state->buildBitmapFromRange(it->minData, it->maxData, it->queryBitmap);
+            }
         }
     }
 
@@ -2033,26 +2468,54 @@ void embedDBInitIterator(embedDBState *state, embedDBIterator *it) {
 #endif
 
     /* Determine which data page should be the first examined if there is a min key and that we have spline points */
-    if (state->spl->count != 0 && it->minKey != NULL && !(EMBEDDB_USING_BINARY_SEARCH(state->parameters))) {
+    if (state->spl != NULL && state->spl->count != 0 && it->minKey != NULL && !(EMBEDDB_USING_BINARY_SEARCH(state->parameters))) {
         /* Spline search */
         uint32_t location, lowbound, highbound = 0;
         splineFind(state->spl, it->minKey, state->compareKey, &location, &lowbound, &highbound);
 
         // Use the low bound as the start for our search
-        it->nextDataPage = max(lowbound, state->minDataPageId);
+        it->nextDataPage = EMBEDDB_MAX(lowbound, state->minDataPageId);
     } else {
         it->nextDataPage = state->minDataPageId;
     }
     it->nextDataRec = 0;
+
+    /* Intra-page binary search to position directly at first record >= minKey */
+    if (it->minKey != NULL && it->nextDataPage <= state->nextDataPageId) {
+        int8_t* buf = NULL;
+        if (it->nextDataPage == state->nextDataPageId) {
+            buf = (int8_t*)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+        } else if (readPage(state, it->nextDataPage % state->numDataPages) == 0) {
+            buf = (int8_t*)state->buffer + EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+        }
+        if (buf != NULL) {
+            count_t recCount = EMBEDDB_GET_COUNT(buf);
+            if (recCount > 0) {
+                count_t lo = 0;
+                count_t hi = recCount;
+                while (lo < hi) {
+                    count_t mid = lo + (hi - lo) / 2;
+                    void* midKey = buf + state->headerSize + (size_t)mid * state->recordSize;
+                    if (state->compareKey(midKey, it->minKey) < 0) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                it->nextDataRec = lo;
+            }
+        }
+    }
 }
 
 /**
  * @brief	Close iterator after use.
  * @param	it		embedDB iterator structure
  */
-void embedDBCloseIterator(embedDBIterator *it) {
-    if (it->queryBitmap != NULL) {
-        free(it->queryBitmap);
+void embedDBCloseIterator(embedDBIterator* it) {
+    if (it != NULL && it->queryBitmap != NULL) {
+        embeddb_free(it->allocator, it->queryBitmap);
+        it->queryBitmap = NULL;
     }
 }
 
@@ -2061,22 +2524,27 @@ void embedDBCloseIterator(embedDBIterator *it) {
  * @param	state	algorithm state structure
  * @returns 0 if successful and a non-zero value otherwise
  */
-int8_t embedDBFlushVar(embedDBState *state) {
+int8_t embedDBFlushVar(embedDBState* state) {
     /* Check if we actually have any variable data in the buffer */
     if (state->currentVarLoc % state->pageSize == state->variableDataHeaderSize) {
         return 0;
     }
 
     // only flush variable buffer
-    id_t writeResult = writeVariablePage(state, (int8_t *)state->buffer + EMBEDDB_VAR_WRITE_BUFFER(state->parameters) * state->pageSize);
-    if (writeResult == -1) {
+    id_t writeResult = writeVariablePage(state, (int8_t*)state->buffer + EMBEDDB_VAR_WRITE_BUFFER(state->parameters) * state->pageSize);
+    if (writeResult == EMBEDDB_INVALID_PAGE_ID) {
 #ifdef PRINT_ERRORS
         printf("Failed to write variable data page during embedDBFlushVar.");
 #endif
         return -1;
     }
 
-    state->fileInterface->flush(state->varFile);
+    if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->varFile) != 1) {
+#ifdef PRINT_ERRORS
+        printf("Failed to flush variable data file during embedDBFlushVar.");
+#endif
+        return -1;
+    }
     // init new buffer
     initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
     // determine how many bytes are left
@@ -2091,42 +2559,60 @@ int8_t embedDBFlushVar(embedDBState *state) {
  * @param	state	algorithm state structure
  * @returns 0 if successful and a non-zero value otherwise
  */
-int8_t embedDBFlush(embedDBState *state) {
+int8_t embedDBFlush(embedDBState* state) {
+    if (state == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
     // As the first buffer is the data write buffer, no address change is required
-    int8_t *buffer = (int8_t *)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
-    if (EMBEDDB_GET_COUNT(buffer) < 1)
+    int8_t* buffer = (int8_t*)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+    count_t flushCount = EMBEDDB_GET_COUNT(buffer);
+    if (flushCount < 1)
         return 0;
 
+    if (flushCount < state->maxRecordsPerPage) {
+        state->hasPartialFlushes = 1;
+    }
+
     id_t pageNum = writePage(state, buffer);
-    if (pageNum == -1) {
+    if (pageNum == EMBEDDB_INVALID_PAGE_ID) {
 #ifdef PRINT_ERRORS
         printf("Failed to write page during embedDBFlush.");
 #endif
         return -1;
     }
 
-    state->fileInterface->flush(state->dataFile);
+    if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->dataFile) != 1) {
+#ifdef PRINT_ERRORS
+        printf("Failed to flush data file during embedDBFlush.");
+#endif
+        return -1;
+    }
 
     indexPage(state, pageNum);
 
     if (EMBEDDB_USING_INDEX(state->parameters)) {
-        void *buf = (int8_t *)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
+        void* buf = (int8_t*)state->buffer + state->pageSize * (EMBEDDB_INDEX_WRITE_BUFFER);
         count_t idxcount = EMBEDDB_GET_COUNT(buf);
         EMBEDDB_INC_COUNT(buf);
 
         /* Copy record onto index page */
-        void *bm = EMBEDDB_GET_BITMAP(state->buffer);
-        memcpy((void *)((int8_t *)buf + EMBEDDB_IDX_HEADER_SIZE + state->bitmapSize * idxcount), bm, state->bitmapSize);
+        void* bm = EMBEDDB_GET_BITMAP_STATE(state->buffer, state);
+        memcpy((void*)((int8_t*)buf + EMBEDDB_IDX_HEADER_SIZE + (size_t)state->bitmapSize * idxcount), bm, state->bitmapSize);
 
         id_t writeResult = writeIndexPage(state, buf);
-        if (writeResult == -1) {
+        if (writeResult == EMBEDDB_INVALID_PAGE_ID) {
 #ifdef PRINT_ERRORS
             printf("Failed to write index page during embedDBFlush.");
 #endif
             return -1;
         }
 
-        state->fileInterface->flush(state->indexFile);
+        if (state->fileInterface->flush != NULL && state->fileInterface->flush(state->indexFile) != 1) {
+#ifdef PRINT_ERRORS
+            printf("Failed to flush index file during embedDBFlush.");
+#endif
+            return -1;
+        }
 
         /* Reinitialize buffer */
         initBufferPage(state, EMBEDDB_INDEX_WRITE_BUFFER);
@@ -2156,7 +2642,7 @@ int8_t embedDBFlush(embedDBState *state) {
  * @param	data	Return variable for data (Pre-allocated)
  * @return	1 if successful, 0 if no more records
  */
-int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *data) {
+int8_t embedDBNext(embedDBState* state, embedDBIterator* it, void* key, void* data) {
     int searchWriteBuf = 0;
     while (1) {
         if (it->nextDataPage > state->nextDataPageId) {
@@ -2177,13 +2663,13 @@ int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *da
 
                 if (readIndexPage(state, indexPage % state->numIndexPages) != 0) {
 #ifdef PRINT_ERRORS
-                    printf("ERROR: Failed to read index page %i (%i)\n", indexPage, indexPage % state->numIndexPages);
+                    printf("ERROR: Failed to read index page %" PRIu32 " (%" PRIu32 ")\n", indexPage, indexPage % state->numIndexPages);
 #endif
                     return 0;
                 }
 
                 // Get bitmap for data page in question
-                void *indexBM = (int8_t *)state->buffer + EMBEDDB_INDEX_READ_BUFFER * state->pageSize + EMBEDDB_IDX_HEADER_SIZE + indexRec * state->bitmapSize;
+                void* indexBM = (int8_t*)state->buffer + EMBEDDB_INDEX_READ_BUFFER * state->pageSize + EMBEDDB_IDX_HEADER_SIZE + indexRec * state->bitmapSize;
 
                 // Determine if we should read the data page
                 if (!bitmapOverlap(it->queryBitmap, indexBM, state->bitmapSize)) {
@@ -2196,13 +2682,13 @@ int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *da
 
         if (searchWriteBuf == 0 && readPage(state, it->nextDataPage % state->numDataPages) != 0) {
 #ifdef PRINT_ERRORS
-            printf("ERROR: Failed to read data page %i (%i)\n", it->nextDataPage, it->nextDataPage % state->numDataPages);
+            printf("ERROR: Failed to read data page %" PRIu32 " (%" PRIu32 ")\n", it->nextDataPage, it->nextDataPage % state->numDataPages);
 #endif
             return 0;
         }
 
         // Keep reading record until we find one that matches the query
-        int8_t *buf = searchWriteBuf == 0 ? (int8_t *)state->buffer + EMBEDDB_DATA_READ_BUFFER * state->pageSize : (int8_t *)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+        int8_t* buf = searchWriteBuf == 0 ? (int8_t*)state->buffer + EMBEDDB_DATA_READ_BUFFER * state->pageSize : (int8_t*)state->buffer + EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
         uint32_t pageRecordCount = EMBEDDB_GET_COUNT(buf);
         while (it->nextDataRec < pageRecordCount) {
             // Get record
@@ -2241,7 +2727,7 @@ int8_t embedDBNext(embedDBState *state, embedDBIterator *it, void *key, void *da
  * @param	varData	Return variable for variable data as a embedDBVarDataStream (Unallocated). Returns NULL if no variable data. **Be sure to free the stream after you are done with it**
  * @return	1 if successful, 0 if no more records
  */
-int8_t embedDBNextVar(embedDBState *state, embedDBIterator *it, void *key, void *data, embedDBVarDataStream **varData) {
+int8_t embedDBNextVar(embedDBState* state, embedDBIterator* it, void* key, void* data, embedDBVarDataStream** varData) {
     if (!EMBEDDB_USING_VDATA(state->parameters)) {
 #ifdef PRINT_ERRORS
         printf("ERROR: embedDBNextVar called when not using variable data\n");
@@ -2255,7 +2741,7 @@ int8_t embedDBNextVar(embedDBState *state, embedDBIterator *it, void *key, void 
         return 0;
     }
 
-    void *outputBuffer = (int8_t *)state->buffer;
+    void* outputBuffer = (int8_t*)state->buffer;
     if (it->nextDataPage == 0 && (EMBEDDB_GET_COUNT(outputBuffer) > 0)) {
         readToWriteBuf(state);
         embedDBFlushVar(state);
@@ -2283,12 +2769,12 @@ int8_t embedDBNextVar(embedDBState *state, embedDBIterator *it, void *key, void 
  * @param   varData Return variable for variable data as a embedDBVarDataStream (Unallocated). Returns NULL if no variable data. **Be sure to free the stream after you are done with it**
  * @return  Returns 0 if successful or no variable data for the record, 1 if the records variable data was overwritten, 2 if the page failed to read, and 3 if the memory failed to allocate.
  */
-int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataStream **varData, id_t recordNumber) {
-    void *dataBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
-    void *record = (int8_t *)dataBuf + state->headerSize + recordNumber * state->recordSize;
+int8_t embedDBSetupVarDataStream(embedDBState* state, void* key, embedDBVarDataStream** varData, id_t recordNumber) {
+    void* dataBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    void* record = (int8_t*)dataBuf + state->headerSize + recordNumber * state->recordSize;
 
     uint32_t varDataAddr = 0;
-    memcpy(&varDataAddr, (int8_t *)record + state->keySize + state->dataSize, sizeof(uint32_t));
+    memcpy(&varDataAddr, (int8_t*)record + state->keySize + state->dataSize, sizeof(uint32_t));
     if (varDataAddr == EMBEDDB_NO_VAR_DATA) {
         *varData = NULL;
         return 0;
@@ -2311,10 +2797,10 @@ int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataS
     }
 
     // Get length of variable data
-    void *varBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
+    void* varBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
     uint32_t pageOffset = varDataAddr % state->pageSize;
     uint32_t dataLen = 0;
-    memcpy(&dataLen, (int8_t *)varBuf + pageOffset, sizeof(uint32_t));
+    memcpy(&dataLen, (int8_t*)varBuf + pageOffset, sizeof(uint32_t));
 
     // Move var data address to the beginning of the data, past the data length
     varDataAddr = (varDataAddr + sizeof(uint32_t)) % (state->numVarPages * state->pageSize);
@@ -2326,7 +2812,7 @@ int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataS
     }
 
     // Create varDataStream
-    embedDBVarDataStream *varDataStream = malloc(sizeof(embedDBVarDataStream));
+    embedDBVarDataStream* varDataStream = (embedDBVarDataStream*)embeddb_alloc(state->allocator, sizeof(embedDBVarDataStream));
     if (varDataStream == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to alloc memory for embedDBVarDataStream\n");
@@ -2351,7 +2837,7 @@ int8_t embedDBSetupVarDataStream(embedDBState *state, void *key, embedDBVarDataS
  * @param	length	Number of bytes to read (Must be <= buffer size)
  * @return	Number of bytes read
  */
-uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *stream, void *buffer, uint32_t length) {
+uint32_t embedDBVarDataStreamRead(embedDBState* state, embedDBVarDataStream* stream, void* buffer, uint32_t length) {
     if (buffer == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Cannot pass null buffer to embedDBVarDataStreamRead\n");
@@ -2363,18 +2849,19 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
     uint32_t pageNum = (stream->fileOffset / state->pageSize) % state->numVarPages;
     if (readVariablePage(state, pageNum) != 0) {
 #ifdef PRINT_ERRORS
-        printf("ERROR: Couldn't read variable data page %d\n", pageNum);
+        printf("ERROR: Couldn't read variable data page %" PRIu32 "\n", pageNum);
 #endif
         return 0;
     }
 
     // Keep reading in data until the buffer is full
-    void *varDataBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
+    void* varDataBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
     uint32_t amtRead = 0;
     while (amtRead < length && stream->bytesRead < stream->totalBytes) {
-        uint16_t pageOffset = stream->fileOffset % state->pageSize;
-        uint32_t amtToRead = min(stream->totalBytes - stream->bytesRead, min(state->pageSize - pageOffset, length - amtRead));
-        memcpy((int8_t *)buffer + amtRead, (int8_t *)varDataBuf + pageOffset, amtToRead);
+        uint16_t pageOffset = (uint16_t)(stream->fileOffset % state->pageSize);
+        uint32_t pageRem = (uint32_t)(state->pageSize - pageOffset);
+        uint32_t amtToRead = EMBEDDB_MIN(stream->totalBytes - stream->bytesRead, EMBEDDB_MIN(pageRem, length - amtRead));
+        memcpy((int8_t*)buffer + amtRead, (int8_t*)varDataBuf + pageOffset, amtToRead);
         amtRead += amtToRead;
         stream->bytesRead += amtToRead;
         stream->fileOffset += amtToRead;
@@ -2384,7 +2871,7 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
             pageNum = (pageNum + 1) % state->numVarPages;
             if (readVariablePage(state, pageNum) != 0) {
 #ifdef PRINT_ERRORS
-                printf("ERROR: Couldn't read variable data page %d\n", pageNum);
+                printf("ERROR: Couldn't read variable data page %" PRIu32 "\n", pageNum);
 #endif
                 return 0;
             }
@@ -2400,17 +2887,21 @@ uint32_t embedDBVarDataStreamRead(embedDBState *state, embedDBVarDataStream *str
  * @brief	Prints statistics.
  * @param	state	embedDB state structure
  */
-void embedDBPrintStats(embedDBState *state) {
-    printf("Num reads: %d\n", state->numReads);
-    printf("Buffer hits: %d\n", state->bufferHits);
-    printf("Num writes: %d\n", state->numWrites);
-    printf("Num index reads: %d\n", state->numIdxReads);
-    printf("Num index writes: %d\n", state->numIdxWrites);
-    printf("Max Error: %d\n", state->maxError);
+void embedDBPrintStats(embedDBState* state) {
+#ifndef EMBEDDB_NO_STDIO
+    printf("Num reads: %" PRIu32 "\n", state->numReads);
+    printf("Buffer hits: %" PRIu32 "\n", state->bufferHits);
+    printf("Num writes: %" PRIu32 "\n", state->numWrites);
+    printf("Num index reads: %" PRIu32 "\n", state->numIdxReads);
+    printf("Num index writes: %" PRIu32 "\n", state->numIdxWrites);
+    printf("Max Error: %" PRId32 "\n", state->maxError);
 
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
         splinePrint(state->spl);
     }
+#else
+    (void)state;
+#endif
 }
 
 /**
@@ -2419,53 +2910,64 @@ void embedDBPrintStats(embedDBState *state) {
  * @param	buffer	Buffer for writing out page
  * @return	Return page number if success, -1 if error.
  */
-id_t writePage(embedDBState *state, void *buffer) {
-    if (state->dataFile == NULL)
-        return -1;
+id_t writePage(embedDBState* state, void* buffer) {
+    if (state->dataFile == NULL) {
+        return EMBEDDB_INVALID_PAGE_ID;
+    }
 
-    /* Always writes to next page number. Returned to user. */
-    id_t pageNum = state->nextDataPageId++;
+    /* Candidate next page number; only committed after write succeeds. */
+    id_t pageNum = state->nextDataPageId;
     id_t physicalPageNum = pageNum % state->numDataPages;
 
     /* Setup page number in header */
     memcpy(buffer, &(pageNum), sizeof(id_t));
 
-    if (state->numAvailDataPages <= 0) {
+    if (state->numAvailDataPages == 0) {
+        uint64_t erasedRecs = embeddb_count_block_records(state, physicalPageNum);
         /* Erase pages to make space for new data */
         int8_t eraseResult = state->fileInterface->erase(physicalPageNum, physicalPageNum + state->eraseSizeInPages, state->pageSize, state->dataFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase data page: %i (%i)\n", pageNum, physicalPageNum);
+            printf("Failed to erase data page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNum);
 #endif
-            return -1;
+            return EMBEDDB_INVALID_PAGE_ID;
         }
+        invalidate_data_cache_range(state, physicalPageNum, state->eraseSizeInPages);
 
         /* Flag the pages as usable to EmbedDB */
         state->numAvailDataPages += state->eraseSizeInPages;
         state->minDataPageId += state->eraseSizeInPages;
+        state->totalRecords = (state->totalRecords > erasedRecs) ? (state->totalRecords - erasedRecs) : 0ULL;
 
         /* remove any spline points related to these pages */
-        if (!EMBEDDB_DISABLED_SPLINE_CLEAN(state->parameters)) {
+        if (!EMBEDDB_DISABLED_SPLINE_CLEAN(state->parameters) && state->spl != NULL) {
             cleanSpline(state, state->minDataPageId);
         }
     }
 
-    /* Seek to page location in file */
+    if (EMBEDDB_USING_CRC(state->parameters)) {
+        uint32_t crc = embeddb_compute_page_crc32(buffer, state->pageSize);
+        memcpy((int8_t*)buffer + EMBEDDB_CRC_OFFSET, &crc, sizeof(crc));
+    }
+
+    /* Write page to storage */
     int32_t val = state->fileInterface->write(buffer, physicalPageNum, state->pageSize, state->dataFile);
     if (val == 0) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write data page: %i (%i)\n", pageNum, physicalPageNum);
+        printf("Failed to write data page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNum);
 #endif
-        return -1;
+        return EMBEDDB_INVALID_PAGE_ID;
     }
 
+    invalidate_data_cache_range(state, physicalPageNum, 1U);
+    state->nextDataPageId = pageNum + 1U;
     state->numAvailDataPages--;
     state->numWrites++;
 
     return pageNum;
 }
 
-int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
+int8_t writeTemporaryPage(embedDBState* state, void* buffer) {
     if (state->dataFile == NULL) {
 #ifdef PRINT_ERRORS
         printf("The dataFile in embedDBState was null.");
@@ -2474,7 +2976,6 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
     }
 
     /* Setup page number in header */
-    /* TODO: Maybe talk to Ramon about optimizing this */
     memcpy(buffer, &(state->nextDataPageId), sizeof(id_t));
 
     /* Wrap if needed */
@@ -2488,7 +2989,7 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
         state->nextRLCPhysicalPageLocation = state->rlcPhysicalStartingPage;
     }
 
-    /* If in pageNum is second page in block, we erase the other record-level consistency block */
+    /* If pageNum is second page in block, we erase the other record-level consistency block */
     if (state->nextRLCPhysicalPageLocation % state->eraseSizeInPages == 1) {
         uint32_t eraseStartingPage = state->rlcPhysicalStartingPage;
         count_t blockSize = state->eraseSizeInPages;
@@ -2500,20 +3001,28 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
         int8_t eraseSuccess = state->fileInterface->erase(eraseStartingPage, eraseEndingPage, state->pageSize, state->dataFile);
         if (!eraseSuccess) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase block starting at physical page %i in the data file.", state->nextRLCPhysicalPageLocation);
-            return -2;
+            printf("Failed to erase block starting at physical page %" PRIu32 " in the data file.", state->nextRLCPhysicalPageLocation);
 #endif
+            return -2;
         }
+        invalidate_data_cache_range(state, eraseStartingPage, blockSize);
     }
 
     /* Write temporary page to storage */
-    int8_t writeSuccess = state->fileInterface->write(buffer, state->nextRLCPhysicalPageLocation++, state->pageSize, state->dataFile);
+    if (EMBEDDB_USING_CRC(state->parameters)) {
+        uint32_t crc = embeddb_compute_page_crc32(buffer, state->pageSize);
+        memcpy((int8_t*)buffer + EMBEDDB_CRC_OFFSET, &crc, sizeof(crc));
+    }
+    uint32_t targetPhys = state->nextRLCPhysicalPageLocation;
+    int8_t writeSuccess = state->fileInterface->write(buffer, targetPhys, state->pageSize, state->dataFile);
     if (!writeSuccess) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write temporary page for record-level-consistency: Logical Page Number %i - Physical Page (%i)\n", state->nextDataPageId, state->nextRLCPhysicalPageLocation - 1);
+        printf("Failed to write temporary page for record-level-consistency: Logical Page Number %" PRIu32 " - Physical Page (%" PRIu32 ")\n", state->nextDataPageId, targetPhys);
 #endif
         return -1;
     }
+    invalidate_data_cache_range(state, targetPhys, 1U);
+    state->nextRLCPhysicalPageLocation = targetPhys + 1U;
 
     return 0;
 }
@@ -2524,13 +3033,13 @@ int8_t writeTemporaryPage(embedDBState *state, void *buffer) {
  * @param	key 	The minimum key embedDB still needs points for
  * @return	Returns the number of points deleted
  */
-uint32_t cleanSpline(embedDBState *state, uint32_t minPageNumber) {
+uint32_t cleanSpline(embedDBState* state, uint32_t minPageNumber) {
     uint32_t numPointsErased = 0;
-    void *nextPoint;
+    void* nextPoint;
     uint32_t currentPageNumber = 0;
     for (size_t i = 0; i < state->spl->count; i++) {
         nextPoint = splinePointLocation(state->spl, i + 1);
-        memcpy(&currentPageNumber, (int8_t *)nextPoint + state->keySize, sizeof(uint32_t));
+        memcpy(&currentPageNumber, (int8_t*)nextPoint + state->keySize, sizeof(uint32_t));
         if (currentPageNumber < minPageNumber) {
             numPointsErased++;
         } else {
@@ -2551,39 +3060,42 @@ uint32_t cleanSpline(embedDBState *state, uint32_t minPageNumber) {
  * @param	buffer	Buffer to use for writing index page
  * @return	Return page number if success, -1 if error.
  */
-id_t writeIndexPage(embedDBState *state, void *buffer) {
-    if (state->indexFile == NULL)
-        return -1;
+id_t writeIndexPage(embedDBState* state, void* buffer) {
+    if (state->indexFile == NULL) {
+        return EMBEDDB_INVALID_PAGE_ID;
+    }
 
-    /* Always writes to next page number. Returned to user. */
-    id_t pageNum = state->nextIdxPageId++;
+    id_t pageNum = state->nextIdxPageId;
     id_t physicalPageNumber = pageNum % state->numIndexPages;
 
     /* Setup page number in header */
     memcpy(buffer, &(pageNum), sizeof(id_t));
 
-    if (state->numAvailIndexPages <= 0) {
+    if (state->numAvailIndexPages == 0) {
         // Erase index pages to make room for new page
         int8_t eraseResult = state->fileInterface->erase(physicalPageNumber, physicalPageNumber + state->eraseSizeInPages, state->pageSize, state->indexFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase data page: %i (%i)\n", pageNum, physicalPageNumber);
+            printf("Failed to erase index page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNumber);
 #endif
-            return -1;
+            return EMBEDDB_INVALID_PAGE_ID;
         }
+        invalidate_index_cache_range(state, physicalPageNumber, state->eraseSizeInPages);
         state->numAvailIndexPages += state->eraseSizeInPages;
         state->minIndexPageId += state->eraseSizeInPages;
     }
 
-    /* Seek to page location in file */
+    /* Write index page */
     int32_t val = state->fileInterface->write(buffer, physicalPageNumber, state->pageSize, state->indexFile);
     if (val == 0) {
 #ifdef PRINT_ERRORS
-        printf("Failed to write index page: %i (%i)\n", pageNum, physicalPageNumber);
+        printf("Failed to write index page: %" PRIu32 " (%" PRIu32 ")\n", pageNum, physicalPageNumber);
 #endif
-        return -1;
+        return EMBEDDB_INVALID_PAGE_ID;
     }
 
+    invalidate_index_cache_range(state, physicalPageNumber, 1U);
+    state->nextIdxPageId = pageNum + 1U;
     state->numAvailIndexPages--;
     state->numIdxWrites++;
 
@@ -2596,80 +3108,85 @@ id_t writeIndexPage(embedDBState *state, void *buffer) {
  * @param	buffer	Buffer to use to write page to storage
  * @return	Return page number if success, -1 if error.
  */
-id_t writeVariablePage(embedDBState *state, void *buffer) {
+id_t writeVariablePage(embedDBState* state, void* buffer) {
     if (state->varFile == NULL) {
-        return -1;
+        return EMBEDDB_INVALID_PAGE_ID;
     }
 
     // Make sure the address being written to wraps around
     id_t physicalPageId = state->nextVarPageId % state->numVarPages;
 
     // Erase data if needed
-    if (state->numAvailVarPages <= 0) {
+    if (state->numAvailVarPages == 0) {
         int8_t eraseResult = state->fileInterface->erase(physicalPageId, physicalPageId + state->eraseSizeInPages, state->pageSize, state->varFile);
         if (eraseResult != 1) {
 #ifdef PRINT_ERRORS
-            printf("Failed to erase data page: %i (%i)\n", state->nextVarPageId, physicalPageId);
+            printf("Failed to erase variable page: %" PRIu32 " (%" PRIu32 ")\n", state->nextVarPageId, physicalPageId);
 #endif
-            return -1;
+            return EMBEDDB_INVALID_PAGE_ID;
         }
+        invalidate_var_cache_range(state, physicalPageId, state->eraseSizeInPages);
         state->numAvailVarPages += state->eraseSizeInPages;
         // Last page that is deleted
         id_t pageNum = (physicalPageId + state->eraseSizeInPages - 1) % state->numVarPages;
 
         // Read in that page so we can update which records we still have the data for
         if (readVariablePage(state, pageNum) != 0) {
-            return -1;
+            return EMBEDDB_INVALID_PAGE_ID;
         }
-        void *buf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters) + sizeof(id_t);
+        void* buf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters) + sizeof(id_t);
         memcpy(&state->minVarRecordId, buf, state->keySize);
         state->minVarRecordId += 1;  // Add one because the result from the last line is a record that is erased
     }
 
     // Add logical page number to data page
-    void *buf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_WRITE_BUFFER(state->parameters);
+    void* buf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_WRITE_BUFFER(state->parameters);
     memcpy(buf, &state->nextVarPageId, sizeof(id_t));
 
     // Write to file
     uint32_t val = state->fileInterface->write(buffer, physicalPageId, state->pageSize, state->varFile);
     if (val == 0) {
-#ifndef PRINT
-        printf("Failed to write vardata page: %i\n", state->nextVarPageId);
+#ifdef PRINT_ERRORS
+        printf("Failed to write vardata page: %" PRIu32 "\n", state->nextVarPageId);
 #endif
-        return -1;
+        return EMBEDDB_INVALID_PAGE_ID;
     }
 
+    invalidate_var_cache_range(state, physicalPageId, 1U);
+    id_t writtenPageId = state->nextVarPageId;
     state->nextVarPageId++;
     state->numAvailVarPages--;
     state->numWrites++;
 
-    return state->nextVarPageId - 1;
+    return writtenPageId;
 }
 
 /**
  * @brief	Memcopies write buffer to the read buffer.
  * @param	state	embedDB algorithm state structure
  */
-void readToWriteBuf(embedDBState *state) {
+void readToWriteBuf(embedDBState* state) {
     // point to read buffer
-    void *readBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    void* readBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_READ_BUFFER;
     // point to write buffer
-    void *writeBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_DATA_WRITE_BUFFER;
+    void* writeBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_DATA_WRITE_BUFFER;
     // copy write buffer to the read buffer.
     memcpy(readBuf, writeBuf, state->pageSize);
+    state->bufferedPageId = EMBEDDB_INVALID_PAGE_ID;
 }
 
 /**
  * @brief	Memcopies variable write buffer to the read buffer.
  * @param	state	embedDB algorithm state structure
  */
-void readToWriteBufVar(embedDBState *state) {
+void readToWriteBufVar(embedDBState* state) {
     // point to read buffer
-    void *readBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
+    void* readBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_READ_BUFFER(state->parameters);
     // point to write buffer
-    void *writeBuf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_VAR_WRITE_BUFFER(state->parameters);
+    void* writeBuf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_VAR_WRITE_BUFFER(state->parameters);
     // copy write buffer to the read buffer.
     memcpy(readBuf, writeBuf, state->pageSize);
+    state->bufferedVarPage = EMBEDDB_INVALID_PAGE_ID;
 }
 
 /**
@@ -2678,21 +3195,33 @@ void readToWriteBufVar(embedDBState *state) {
  * @param	pageNum	Page number to read
  * @return	Return 0 if success, -1 if error.
  */
-int8_t readPage(embedDBState *state, id_t pageNum) {
+int8_t readPage(embedDBState* state, id_t pageNum) {
     /* Check if page is currently in buffer */
     if (pageNum == state->bufferedPageId) {
         state->bufferHits++;
         return 0;
     }
 
-    void *buf = (int8_t *)state->buffer + state->pageSize;
+    void* buf = (int8_t*)state->buffer + state->pageSize;
 
     /* Page is not in buffer. Read from storage. */
     /* Read page into start of buffer 1 */
-    if (0 == state->fileInterface->read(buf, pageNum, state->pageSize, state->dataFile))
+    if (0 == state->fileInterface->read(buf, pageNum, state->pageSize, state->dataFile)) {
         return -1;
+    }
 
     state->numReads++;
+
+    if (EMBEDDB_USING_CRC(state->parameters)) {
+        uint32_t storedCrc = 0;
+        memcpy(&storedCrc, (int8_t*)buf + EMBEDDB_CRC_OFFSET, sizeof(storedCrc));
+        uint32_t calcCrc = embeddb_compute_page_crc32(buf, state->pageSize);
+        if (storedCrc != calcCrc) {
+            state->bufferedPageId = EMBEDDB_INVALID_PAGE_ID;
+            return EMBEDDB_ERR_CORRUPT;
+        }
+    }
+
     state->bufferedPageId = pageNum;
     return 0;
 }
@@ -2703,14 +3232,14 @@ int8_t readPage(embedDBState *state, id_t pageNum) {
  * @param	pageNum	Page number to read
  * @return	Return 0 if success, -1 if error.
  */
-int8_t readIndexPage(embedDBState *state, id_t pageNum) {
+int8_t readIndexPage(embedDBState* state, id_t pageNum) {
     /* Check if page is currently in buffer */
     if (pageNum == state->bufferedIndexPageId) {
         state->bufferHits++;
         return 0;
     }
 
-    void *buf = (int8_t *)state->buffer + state->pageSize * EMBEDDB_INDEX_READ_BUFFER;
+    void* buf = (int8_t*)state->buffer + state->pageSize * EMBEDDB_INDEX_READ_BUFFER;
 
     /* Page is not in buffer. Read from storage. */
     /* Read page into start of buffer */
@@ -2728,7 +3257,7 @@ int8_t readIndexPage(embedDBState *state, id_t pageNum) {
  * @param 	pageNum Page number to read
  * @return 	Return 0 if success, -1 if error
  */
-int8_t readVariablePage(embedDBState *state, id_t pageNum) {
+int8_t readVariablePage(embedDBState* state, id_t pageNum) {
     // Check if page is currently in buffer
     if (pageNum == state->bufferedVarPage) {
         state->bufferHits++;
@@ -2736,7 +3265,7 @@ int8_t readVariablePage(embedDBState *state, id_t pageNum) {
     }
 
     // Get buffer to read into
-    void *buf = (int8_t *)state->buffer + EMBEDDB_VAR_READ_BUFFER(state->parameters) * state->pageSize;
+    void* buf = (int8_t*)state->buffer + EMBEDDB_VAR_READ_BUFFER(state->parameters) * state->pageSize;
 
     // Read in one page worth of data
     if (state->fileInterface->read(buf, pageNum, state->pageSize, state->varFile) == 0) {
@@ -2753,7 +3282,7 @@ int8_t readVariablePage(embedDBState *state, id_t pageNum) {
  * @brief	Resets statistics.
  * @param	state	embedDB state structure
  */
-void embedDBResetStats(embedDBState *state) {
+void embedDBResetStats(embedDBState* state) {
     state->numReads = 0;
     state->numWrites = 0;
     state->bufferHits = 0;
@@ -2765,7 +3294,7 @@ void embedDBResetStats(embedDBState *state) {
  * @brief	Closes structure and frees any dynamic space.
  * @param	state	embedDB state structure
  */
-void embedDBClose(embedDBState *state) {
+void embedDBClose(embedDBState* state) {
     if (state->dataFile != NULL) {
         state->fileInterface->close(state->dataFile);
     }
@@ -2776,10 +3305,485 @@ void embedDBClose(embedDBState *state) {
         state->fileInterface->close(state->varFile);
     }
     if (!EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
-        splineClose(state->spl);
-        free(state->spl);
-        state->spl = NULL;
+        embeddb_cleanup_spline(state);
     }
+}
+
+int8_t embedDBCompareUInt32(void* a, void* b) {
+    uint32_t va;
+    uint32_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+}
+
+int8_t embedDBCompareUInt64(void* a, void* b) {
+    uint64_t va;
+    uint64_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+}
+
+int8_t embedDBCompareInt32(void* a, void* b) {
+    int32_t va;
+    int32_t vb;
+    memcpy(&va, a, sizeof(va));
+    memcpy(&vb, b, sizeof(vb));
+    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+}
+
+/* ===== Block 2 Core Capabilities: Reverse Iterator, Pruning, Lifecycle & Metadata ===== */
+
+static int32_t find_last_rec_le_in_page(embedDBState* state, const void* buf, void* maxKey) {
+    count_t recCount = EMBEDDB_GET_COUNT(buf);
+    if (recCount == 0U) {
+        return -1;
+    }
+    int32_t lo = 0;
+    int32_t hi = (int32_t)recCount - 1;
+    int32_t ans = -1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        void* midKey = (int8_t*)buf + state->headerSize + (size_t)mid * (size_t)state->recordSize;
+        if (state->compareKey(midKey, maxKey) <= 0) {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
+void embedDBInitReverseIterator(embedDBState* state, embedDBIterator* it) {
+    if (it == NULL) {
+        return;
+    }
+    it->queryBitmap = NULL;
+    it->allocator = (state != NULL) ? state->allocator : NULL;
+    it->reverseDone = 1;
+    it->nextDataPage = 0;
+    it->nextDataRec = 0;
+
+    if (state == NULL || state->buffer == NULL) {
+        return;
+    }
+
+    if (EMBEDDB_USING_BMAP(state->parameters)) {
+        if (it->minData != NULL || it->maxData != NULL) {
+            it->queryBitmap = embeddb_alloc(state->allocator, (size_t)state->bitmapSize);
+            if (it->queryBitmap != NULL) {
+                memset(it->queryBitmap, 0, (size_t)state->bitmapSize);
+                state->buildBitmapFromRange(it->minData, it->maxData, it->queryBitmap);
+            }
+        }
+    }
+
+    void* writeBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+    void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+    count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+    bool hasDiskPages = (state->nextDataPageId > state->minDataPageId);
+
+    if (!hasDiskPages && wbCount == 0U) {
+        return;
+    }
+
+    if (it->maxKey == NULL) {
+        if (wbCount > 0U) {
+            it->nextDataPage = state->nextDataPageId;
+            it->nextDataRec = (uint16_t)(wbCount - 1U);
+            it->reverseDone = 0;
+            return;
+        }
+        id_t lastPage = state->nextDataPageId - 1U;
+        if (readPage(state, lastPage % state->numDataPages) == 0) {
+            count_t pc = EMBEDDB_GET_COUNT(readBuf);
+            if (pc > 0U) {
+                it->nextDataPage = lastPage;
+                it->nextDataRec = (uint16_t)(pc - 1U);
+                it->reverseDone = 0;
+            }
+        }
+        return;
+    }
+
+    /* maxKey specified: check write buffer first */
+    if (wbCount > 0U && state->compareKey(embedDBGetMinKey(state, writeBuf), it->maxKey) <= 0) {
+        int32_t recIdx = find_last_rec_le_in_page(state, writeBuf, it->maxKey);
+        if (recIdx >= 0) {
+            it->nextDataPage = state->nextDataPageId;
+            it->nextDataRec = (uint16_t)recIdx;
+            it->reverseDone = 0;
+            return;
+        }
+    }
+
+    if (!hasDiskPages) {
+        return;
+    }
+
+    /* Binary search disk pages [loPage, hiPage] for largest page with minKey <= maxKey */
+    id_t loPage = state->minDataPageId;
+    id_t hiPage = state->nextDataPageId - 1U;
+
+    if (state->spl != NULL && state->spl->count != 0 && !EMBEDDB_USING_BINARY_SEARCH(state->parameters)) {
+        id_t loc = 0, low = 0, high = 0;
+        splineFind(state->spl, it->maxKey, state->compareKey, &loc, &low, &high);
+        id_t clampedHi = (high > hiPage) ? hiPage : high;
+        if (clampedHi >= loPage && readPage(state, clampedHi % state->numDataPages) == 0) {
+            if (state->compareKey(embedDBGetMaxKey(state, readBuf), it->maxKey) >= 0) {
+                hiPage = clampedHi;
+                if (low > loPage && low <= hiPage && readPage(state, low % state->numDataPages) == 0 &&
+                    state->compareKey(embedDBGetMinKey(state, readBuf), it->maxKey) <= 0) {
+                    loPage = low;
+                }
+            } else {
+                loPage = clampedHi;
+            }
+        }
+    }
+
+    id_t bestPage = EMBEDDB_INVALID_PAGE_ID;
+    while (loPage <= hiPage) {
+        id_t mid = loPage + (hiPage - loPage) / 2U;
+        if (readPage(state, mid % state->numDataPages) != 0) {
+            if (mid == 0U) {
+                break;
+            }
+            hiPage = mid - 1U;
+            continue;
+        }
+        if (state->compareKey(embedDBGetMinKey(state, readBuf), it->maxKey) <= 0) {
+            bestPage = mid;
+            if (mid == hiPage) {
+                break;
+            }
+            loPage = mid + 1U;
+        } else {
+            if (mid == loPage) {
+                break;
+            }
+            hiPage = mid - 1U;
+        }
+    }
+
+    if (bestPage == EMBEDDB_INVALID_PAGE_ID) {
+        return;
+    }
+    if (readPage(state, bestPage % state->numDataPages) != 0) {
+        return;
+    }
+    int32_t recIdx = find_last_rec_le_in_page(state, readBuf, it->maxKey);
+    if (recIdx >= 0) {
+        it->nextDataPage = bestPage;
+        it->nextDataRec = (uint16_t)recIdx;
+        it->reverseDone = 0;
+    }
+}
+
+int8_t embedDBPrev(embedDBState* state, embedDBIterator* it, void* key, void* data) {
+    if (state == NULL || it == NULL || key == NULL || data == NULL || it->reverseDone != 0U) {
+        return 0;
+    }
+
+    while (1) {
+        int searchWriteBuf = (it->nextDataPage == state->nextDataPageId) ? 1 : 0;
+
+        if (searchWriteBuf == 0) {
+            if (it->nextDataPage < state->minDataPageId || it->nextDataPage >= state->nextDataPageId) {
+                it->reverseDone = 1;
+                return 0;
+            }
+
+            /* Optional index bitmap skip when entering a disk page from its end */
+            if (it->nextDataRec == UINT16_MAX && it->queryBitmap != NULL && state->indexFile != NULL) {
+                uint32_t indexPage = it->nextDataPage / state->maxIdxRecordsPerPage;
+                uint16_t indexRec = (uint16_t)(it->nextDataPage % state->maxIdxRecordsPerPage);
+                if (indexPage >= state->minIndexPageId && indexPage < state->nextIdxPageId) {
+                    if (readIndexPage(state, indexPage % state->numIndexPages) != 0) {
+                        it->reverseDone = 1;
+                        return 0;
+                    }
+                    const uint8_t* indexBM = (const uint8_t*)state->buffer +
+                                             (size_t)EMBEDDB_INDEX_READ_BUFFER * state->pageSize +
+                                             EMBEDDB_IDX_HEADER_SIZE + (size_t)indexRec * state->bitmapSize;
+                    if (!bitmapOverlap((const uint8_t*)it->queryBitmap, indexBM, state->bitmapSize)) {
+                        if (it->nextDataPage == 0U || it->nextDataPage <= state->minDataPageId) {
+                            it->reverseDone = 1;
+                            return 0;
+                        }
+                        it->nextDataPage--;
+                        continue;
+                    }
+                }
+            }
+
+            if (readPage(state, it->nextDataPage % state->numDataPages) != 0) {
+                it->reverseDone = 1;
+                return 0;
+            }
+        }
+
+        int8_t* buf = (searchWriteBuf == 0)
+                          ? ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize)
+                          : ((int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize);
+        count_t pageRecordCount = EMBEDDB_GET_COUNT(buf);
+
+        if (pageRecordCount == 0U) {
+            if (it->nextDataPage == 0U || it->nextDataPage <= state->minDataPageId) {
+                it->reverseDone = 1;
+                return 0;
+            }
+            it->nextDataPage--;
+            it->nextDataRec = UINT16_MAX;
+            continue;
+        }
+
+        if (it->nextDataRec >= pageRecordCount) {
+            it->nextDataRec = (uint16_t)(pageRecordCount - 1U);
+        }
+
+        while (1) {
+            uint16_t idx = it->nextDataRec;
+            memcpy(key, buf + state->headerSize + (size_t)idx * (size_t)state->recordSize, state->keySize);
+            memcpy(data, buf + state->headerSize + (size_t)idx * (size_t)state->recordSize + state->keySize, state->dataSize);
+
+            bool pageDone = false;
+            bool noMorePages = false;
+            if (idx > 0U) {
+                it->nextDataRec = (uint16_t)(idx - 1U);
+            } else {
+                pageDone = true;
+                if (it->nextDataPage == 0U || it->nextDataPage <= state->minDataPageId) {
+                    noMorePages = true;
+                } else {
+                    it->nextDataPage--;
+                    it->nextDataRec = UINT16_MAX;
+                }
+            }
+
+            if (it->minKey != NULL && state->compareKey(key, it->minKey) < 0) {
+                it->reverseDone = 1;
+                return 0;
+            }
+
+            bool matched = true;
+            if (it->maxKey != NULL && state->compareKey(key, it->maxKey) > 0) {
+                matched = false;
+            } else if (it->minData != NULL && state->compareData(data, it->minData) < 0) {
+                matched = false;
+            } else if (it->maxData != NULL && state->compareData(data, it->maxData) > 0) {
+                matched = false;
+            }
+
+            if (matched) {
+                if (noMorePages) {
+                    it->reverseDone = 1;
+                }
+                return 1;
+            }
+
+            if (noMorePages) {
+                it->reverseDone = 1;
+                return 0;
+            }
+            if (pageDone) {
+                break;
+            }
+        }
+    }
+}
+
+int8_t embedDBReset(embedDBState* state) {
+    if (state == NULL || state->fileInterface == NULL || state->buffer == NULL || state->dataFile == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+
+    if (state->fileInterface->close != NULL) {
+        (void)state->fileInterface->close(state->dataFile);
+        if (state->indexFile != NULL) {
+            (void)state->fileInterface->close(state->indexFile);
+        }
+        if (state->varFile != NULL) {
+            (void)state->fileInterface->close(state->varFile);
+        }
+    }
+
+    if (!state->fileInterface->open(state->dataFile, EMBEDDB_FILE_MODE_W_PLUS_B)) {
+        return EMBEDDB_ERR_IO;
+    }
+
+    if (EMBEDDB_USING_INDEX(state->parameters) && state->indexFile != NULL) {
+        if (!state->fileInterface->open(state->indexFile, EMBEDDB_FILE_MODE_W_PLUS_B)) {
+            return EMBEDDB_ERR_IO;
+        }
+        initBufferPage(state, EMBEDDB_INDEX_WRITE_BUFFER);
+        void* idxBuf = (int8_t*)state->buffer + (size_t)state->pageSize * EMBEDDB_INDEX_WRITE_BUFFER;
+        id_t zero = 0;
+        memcpy((int8_t*)idxBuf + 8, &zero, sizeof(id_t));
+        state->nextIdxPageId = 0;
+        state->minIndexPageId = 0;
+        state->numAvailIndexPages = state->numIndexPages;
+    }
+
+    if (EMBEDDB_USING_VDATA(state->parameters) && state->varFile != NULL) {
+        if (!state->fileInterface->open(state->varFile, EMBEDDB_FILE_MODE_W_PLUS_B)) {
+            return EMBEDDB_ERR_IO;
+        }
+        initBufferPage(state, EMBEDDB_VAR_WRITE_BUFFER(state->parameters));
+        state->currentVarLoc = state->variableDataHeaderSize;
+        state->minVarRecordId = UINT64_MAX;
+        state->numAvailVarPages = state->numVarPages;
+        state->nextVarPageId = 0;
+    }
+
+    initBufferPage(state, EMBEDDB_DATA_WRITE_BUFFER);
+    state->nextDataPageId = 0;
+    state->minDataPageId = 0;
+    state->numAvailDataPages = state->numDataPages;
+    if (EMBEDDB_USING_RECORD_LEVEL_CONSISTENCY(state->parameters)) {
+        state->numAvailDataPages -= (state->eraseSizeInPages * 2U);
+        state->rlcPhysicalStartingPage = state->eraseSizeInPages;
+        state->nextRLCPhysicalPageLocation = state->eraseSizeInPages;
+    }
+
+    state->bufferedPageId = EMBEDDB_INVALID_PAGE_ID;
+    state->bufferedIndexPageId = EMBEDDB_INVALID_PAGE_ID;
+    state->bufferedVarPage = EMBEDDB_INVALID_PAGE_ID;
+    state->totalRecords = 0;
+    memset(state->lastKey, 0, sizeof(state->lastKey));
+    state->hasLastKey = 0;
+    state->hasPartialFlushes = 0;
+    state->maxError = (int32_t)state->maxRecordsPerPage;
+
+    if (state->spl != NULL) {
+        splineReset(state->spl);
+    }
+    embedDBResetStats(state);
+    return EMBEDDB_OK;
+}
+
+int8_t embedDBPruneBeforeKey(embedDBState* state, const void* cutoffKey, uint32_t* outPrunedPages) {
+    if (outPrunedPages != NULL) {
+        *outPrunedPages = 0;
+    }
+    if (state == NULL || cutoffKey == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    if (state->dataFile == NULL || state->fileInterface == NULL || state->eraseSizeInPages == 0U) {
+        return EMBEDDB_ERR_INVALID_ARG;
+    }
+
+    void* readBuf = (int8_t*)state->buffer + (size_t)state->pageSize * EMBEDDB_DATA_READ_BUFFER;
+    uint32_t prunedPages = 0;
+
+    while ((state->nextDataPageId > state->minDataPageId) &&
+           ((state->nextDataPageId - state->minDataPageId) >= state->eraseSizeInPages)) {
+        id_t lastLogicalInBlock = state->minDataPageId + state->eraseSizeInPages - 1U;
+        id_t lastPhysInBlock = lastLogicalInBlock % state->numDataPages;
+
+        if (readPage(state, lastPhysInBlock) != 0) {
+            return EMBEDDB_ERR_IO;
+        }
+        count_t lastCount = EMBEDDB_GET_COUNT(readBuf);
+        if (lastCount == 0U) {
+            break;
+        }
+
+        /* Because keys are strictly ascending, if the block's largest key < cutoffKey, the entire block is eligible */
+        if (state->compareKey(embedDBGetMaxKey(state, readBuf), (void*)cutoffKey) >= 0) {
+            break;
+        }
+
+        id_t physStart = state->minDataPageId % state->numDataPages;
+        uint64_t blockRecs = embeddb_count_block_records(state, physStart);
+
+        if (state->fileInterface->erase(physStart, physStart + state->eraseSizeInPages, state->pageSize, state->dataFile) != 1) {
+            return EMBEDDB_ERR_IO;
+        }
+        invalidate_data_cache_range(state, physStart, state->eraseSizeInPages);
+
+        state->minDataPageId += state->eraseSizeInPages;
+        state->numAvailDataPages += state->eraseSizeInPages;
+        state->totalRecords = (state->totalRecords > blockRecs) ? (state->totalRecords - blockRecs) : 0ULL;
+        prunedPages += state->eraseSizeInPages;
+    }
+
+    if (prunedPages > 0U && !EMBEDDB_DISABLED_SPLINE_CLEAN(state->parameters) && state->spl != NULL) {
+        cleanSpline(state, state->minDataPageId);
+    }
+
+    if (outPrunedPages != NULL) {
+        *outPrunedPages = prunedPages;
+    }
+    return EMBEDDB_OK;
+}
+
+uint64_t embedDBGetRecordCount(const embedDBState* state) {
+    if (state == NULL) {
+        return 0;
+    }
+    return state->totalRecords;
+}
+
+int8_t embedDBGetLastKey(const embedDBState* state, void* outKey) {
+    if (state == NULL || outKey == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    if (state->hasLastKey == 0U) {
+        return EMBEDDB_ERR_NOT_FOUND;
+    }
+    memcpy(outKey, state->lastKey, state->keySize);
+    return EMBEDDB_OK;
+}
+
+int8_t embedDBGetKeyRange(embedDBState* state, void* outMinKey, void* outMaxKey) {
+    if (state == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    void* writeBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_WRITE_BUFFER * state->pageSize;
+    count_t wbCount = EMBEDDB_GET_COUNT(writeBuf);
+    bool hasDiskPages = (state->nextDataPageId > state->minDataPageId);
+
+    if ((!hasDiskPages && wbCount == 0U) || state->hasLastKey == 0U) {
+        return EMBEDDB_ERR_NOT_FOUND;
+    }
+
+    if (outMinKey != NULL) {
+        if (hasDiskPages) {
+            if (readPage(state, state->minDataPageId % state->numDataPages) != 0) {
+                return EMBEDDB_ERR_IO;
+            }
+            void* readBuf = (int8_t*)state->buffer + (size_t)EMBEDDB_DATA_READ_BUFFER * state->pageSize;
+            memcpy(outMinKey, embedDBGetMinKey(state, readBuf), state->keySize);
+        } else {
+            memcpy(outMinKey, embedDBGetMinKey(state, writeBuf), state->keySize);
+        }
+    }
+
+    if (outMaxKey != NULL) {
+        memcpy(outMaxKey, state->lastKey, state->keySize);
+    }
+    return EMBEDDB_OK;
+}
+
+int8_t embedDBGetStats(const embedDBState* state, embedDBStats* outStats) {
+    if (state == NULL || outStats == NULL) {
+        return EMBEDDB_ERR_NULL;
+    }
+    outStats->numReads = state->numReads;
+    outStats->bufferHits = state->bufferHits;
+    outStats->numWrites = state->numWrites;
+    outStats->numIdxReads = state->numIdxReads;
+    outStats->numIdxWrites = state->numIdxWrites;
+    outStats->numDataPagesUsed = (state->nextDataPageId >= state->minDataPageId)
+                                     ? (state->nextDataPageId - state->minDataPageId)
+                                     : 0U;
+    outStats->numDataPagesTotal = state->numDataPages;
+    outStats->totalRecords = state->totalRecords;
+    outStats->maxError = state->maxError;
+    return EMBEDDB_OK;
 }
 
 /************************************************************schema.c************************************************************/
@@ -2828,8 +3832,8 @@ void embedDBClose(embedDBState *state) {
  * @param	colSignedness	An array describing if the data in the column is signed or unsigned. Use the defined constants embedDB_COLUMNN_SIGNED or embedDB_COLUMN_UNSIGNED
  * @param   colTypes        An array describing the type of the column. Use the defined constants embedDB_COLUMN_INT or embedDB_COLUMN_FLOAT
  */
-embedDBSchema *embedDBCreateSchema(uint8_t numCols, int8_t *colSizes, int8_t *colSignedness, ColumnType *colTypes) {
-    embedDBSchema *schema = malloc(sizeof(embedDBSchema));
+embedDBSchema* embedDBCreateSchema(uint8_t numCols, int8_t* colSizes, int8_t* colSignedness, ColumnType* colTypes) {
+    embedDBSchema* schema = malloc(sizeof(embedDBSchema));
     schema->columnSizes = malloc(numCols * sizeof(int8_t));
     schema->numCols = numCols;
     schema->columnTypes = malloc(numCols * sizeof(ColumnType));
@@ -2864,7 +3868,7 @@ embedDBSchema *embedDBCreateSchema(uint8_t numCols, int8_t *colSizes, int8_t *co
 /**
  * @brief	Free a schema. Sets the schema pointer to NULL.
  */
-void embedDBFreeSchema(embedDBSchema **schema) {
+void embedDBFreeSchema(embedDBSchema** schema) {
     if (*schema == NULL) return;
     free((*schema)->columnSizes);
     free((*schema)->columnTypes);
@@ -2875,7 +3879,7 @@ void embedDBFreeSchema(embedDBSchema **schema) {
 /**
  * @brief	Uses schema to determine the length of buffer to allocate and callocs that space
  */
-void *createBufferFromSchema(embedDBSchema *schema) {
+void* createBufferFromSchema(embedDBSchema* schema) {
     uint16_t totalSize = 0;
     for (uint8_t i = 0; i < schema->numCols; i++) {
         totalSize += abs(schema->columnSizes[i]);
@@ -2886,8 +3890,8 @@ void *createBufferFromSchema(embedDBSchema *schema) {
 /**
  * @brief	Deep copy schema and return a pointer to the copy
  */
-embedDBSchema *copySchema(const embedDBSchema *schema) {
-    embedDBSchema *copy = malloc(sizeof(embedDBSchema));
+embedDBSchema* copySchema(const embedDBSchema* schema) {
+    embedDBSchema* copy = malloc(sizeof(embedDBSchema));
     if (copy == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: malloc failed while copying schema\n");
@@ -2911,7 +3915,7 @@ embedDBSchema *copySchema(const embedDBSchema *schema) {
 /**
  * @brief	Finds byte offset of the column from the beginning of the record
  */
-uint16_t getColOffsetFromSchema(embedDBSchema *schema, uint8_t colNum) {
+uint16_t getColOffsetFromSchema(embedDBSchema* schema, uint8_t colNum) {
     uint16_t pos = 0;
     for (uint8_t i = 0; i < colNum; i++) {
         pos += abs(schema->columnSizes[i]);
@@ -2922,7 +3926,7 @@ uint16_t getColOffsetFromSchema(embedDBSchema *schema, uint8_t colNum) {
 /**
  * @brief	Calculates record size from schema
  */
-uint16_t getRecordSizeFromSchema(embedDBSchema *schema) {
+uint16_t getRecordSizeFromSchema(embedDBSchema* schema) {
     uint16_t size = 0;
     for (uint8_t i = 0; i < schema->numCols; i++) {
         size += abs(schema->columnSizes[i]);
@@ -2930,7 +3934,7 @@ uint16_t getRecordSizeFromSchema(embedDBSchema *schema) {
     return size;
 }
 
-void printSchema(embedDBSchema *schema) {
+void printSchema(embedDBSchema* schema) {
     for (uint8_t i = 0; i < schema->numCols; i++) {
         if (i) {
             printf(", ");
@@ -2983,10 +3987,10 @@ void printSchema(embedDBSchema *schema) {
 /**
  * @return	Returns -1, 0, 1 as a comparator normally would
  */
-int8_t compareUnsignedNumbers(const void *num1, const void *num2, int8_t numBytes) {
+int8_t compareUnsignedNumbers(const void* num1, const void* num2, int8_t numBytes) {
     // Cast the pointers to unsigned char pointers for byte-wise comparison
-    const uint8_t *bytes1 = (const uint8_t *)num1;
-    const uint8_t *bytes2 = (const uint8_t *)num2;
+    const uint8_t* bytes1 = (const uint8_t*)num1;
+    const uint8_t* bytes2 = (const uint8_t*)num2;
 
     for (int8_t i = numBytes - 1; i >= 0; i--) {
         if (bytes1[i] < bytes2[i]) {
@@ -3003,10 +4007,10 @@ int8_t compareUnsignedNumbers(const void *num1, const void *num2, int8_t numByte
 /**
  * @return	Returns -1, 0, 1 as a comparator normally would
  */
-int8_t compareSignedNumbers(const void *num1, const void *num2, int8_t numBytes) {
+int8_t compareSignedNumbers(const void* num1, const void* num2, int8_t numBytes) {
     // Cast the pointers to unsigned char pointers for byte-wise comparison
-    const uint8_t *bytes1 = (const uint8_t *)num1;
-    const uint8_t *bytes2 = (const uint8_t *)num2;
+    const uint8_t* bytes1 = (const uint8_t*)num1;
+    const uint8_t* bytes2 = (const uint8_t*)num2;
 
     // Check the sign bits of the most significant bytes
     int sign1 = bytes1[numBytes - 1] & 0x80;
@@ -3033,8 +4037,8 @@ int8_t compareSignedNumbers(const void *num1, const void *num2, int8_t numBytes)
 /**
  * @return	0 or 1 to indicate if inequality is true
  */
-int8_t compare(void *a, uint8_t operation, void *b, int8_t isSigned, int8_t numBytes) {
-    int8_t (*compFunc)(const void *num1, const void *num2, int8_t numBytes) = isSigned ? compareSignedNumbers : compareUnsignedNumbers;
+int8_t compare(void* a, uint8_t operation, void* b, int8_t isSigned, int8_t numBytes) {
+    int8_t (*compFunc)(const void* num1, const void* num2, int8_t numBytes) = isSigned ? compareSignedNumbers : compareUnsignedNumbers;
     switch (operation) {
         case SELECT_GT:
             return compFunc(a, b, numBytes) > 0;
@@ -3057,11 +4061,11 @@ int8_t compare(void *a, uint8_t operation, void *b, int8_t isSigned, int8_t numB
  * @brief	Extract a record from an operator
  * @return	1 if a record was returned, 0 if there are no more rows to return
  */
-int8_t exec(embedDBOperator *op) {
+int8_t exec(embedDBOperator* op) {
     return op->next(op);
 }
 
-void initTableScan(embedDBOperator *op) {
+void initTableScan(embedDBOperator* op) {
     if (op->input != NULL) {
 #ifdef PRINT_ERRORS
         printf("WARNING: TableScan operator should not have an input operator\n");
@@ -3082,7 +4086,7 @@ void initTableScan(embedDBOperator *op) {
     }
 
     // Check that the provided key schema matches what is in the state
-    embedDBState *embedDBstate = (embedDBState *)(((void **)op->state)[0]);
+    embedDBState* embedDBstate = (embedDBState*)(((void**)op->state)[0]);
     if (op->schema->columnSizes[0] <= 0 || abs(op->schema->columnSizes[0]) != embedDBstate->keySize) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Make sure the the key column is at index 0 of the schema initialization and that it matches the keySize in the state and is unsigned\n");
@@ -3108,7 +4112,7 @@ void initTableScan(embedDBOperator *op) {
     }
 }
 
-int8_t nextTableScan(embedDBOperator *op) {
+int8_t nextTableScan(embedDBOperator* op) {
     // Check that a schema was set
     if (op->schema == NULL) {
 #ifdef PRINT_ERRORS
@@ -3118,16 +4122,16 @@ int8_t nextTableScan(embedDBOperator *op) {
     }
 
     // Get next record
-    embedDBState *state = (embedDBState *)(((void **)op->state)[0]);
-    embedDBIterator *it = (embedDBIterator *)(((void **)op->state)[1]);
-    if (!embedDBNext(state, it, op->recordBuffer, (int8_t *)op->recordBuffer + state->keySize)) {
+    embedDBState* state = (embedDBState*)(((void**)op->state)[0]);
+    embedDBIterator* it = (embedDBIterator*)(((void**)op->state)[1]);
+    if (!embedDBNext(state, it, op->recordBuffer, (int8_t*)op->recordBuffer + state->keySize)) {
         return 0;
     }
 
     return 1;
 }
 
-void closeTableScan(embedDBOperator *op) {
+void closeTableScan(embedDBOperator* op) {
     embedDBFreeSchema(&op->schema);
     free(op->recordBuffer);
     op->recordBuffer = NULL;
@@ -3141,7 +4145,7 @@ void closeTableScan(embedDBOperator *op) {
  * @param	it			An initialized iterator setup to read relevent records for this query
  * @param	baseSchema	The schema of the database being read from
  */
-embedDBOperator *createTableScanOperator(embedDBState *state, embedDBIterator *it, embedDBSchema *baseSchema) {
+embedDBOperator* createTableScanOperator(embedDBState* state, embedDBIterator* it, embedDBSchema* baseSchema) {
     // Ensure all fields are not NULL
     if (state == NULL || it == NULL || baseSchema == NULL) {
 #ifdef PRINT_ERRORS
@@ -3150,7 +4154,7 @@ embedDBOperator *createTableScanOperator(embedDBState *state, embedDBIterator *i
         return NULL;
     }
 
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: malloc failed while creating TableScan operator\n");
@@ -3158,15 +4162,15 @@ embedDBOperator *createTableScanOperator(embedDBState *state, embedDBIterator *i
         return NULL;
     }
 
-    op->state = malloc(2 * sizeof(void *));
+    op->state = malloc(2 * sizeof(void*));
     if (op->state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: malloc failed while creating TableScan operator\n");
 #endif
         return NULL;
     }
-    memcpy(op->state, &state, sizeof(void *));
-    memcpy((int8_t *)op->state + sizeof(void *), &it, sizeof(void *));
+    memcpy(op->state, &state, sizeof(void*));
+    memcpy((int8_t*)op->state + sizeof(void*), &it, sizeof(void*));
 
     op->schema = copySchema(baseSchema);
     op->input = NULL;
@@ -3179,7 +4183,7 @@ embedDBOperator *createTableScanOperator(embedDBState *state, embedDBIterator *i
     return op;
 }
 
-void initProjection(embedDBOperator *op) {
+void initProjection(embedDBOperator* op) {
     if (op->input == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Projection operator needs an input operator\n");
@@ -3191,9 +4195,9 @@ void initProjection(embedDBOperator *op) {
     op->input->init(op->input);
 
     // Get state
-    uint8_t numCols = *(uint8_t *)op->state;
-    uint8_t *cols = (uint8_t *)op->state + 1;
-    const embedDBSchema *inputSchema = op->input->schema;
+    uint8_t numCols = *(uint8_t*)op->state;
+    uint8_t* cols = (uint8_t*)op->state + 1;
+    const embedDBSchema* inputSchema = op->input->schema;
 
     // Init output schema
     if (op->schema == NULL) {
@@ -3232,10 +4236,10 @@ void initProjection(embedDBOperator *op) {
     }
 }
 
-int8_t nextProjection(embedDBOperator *op) {
-    uint8_t numCols = *(uint8_t *)op->state;
-    uint8_t *cols = (uint8_t *)op->state + 1;
-    embedDBSchema *inputSchema = op->input->schema;
+int8_t nextProjection(embedDBOperator* op) {
+    uint8_t numCols = *(uint8_t*)op->state;
+    uint8_t* cols = (uint8_t*)op->state + 1;
+    embedDBSchema* inputSchema = op->input->schema;
 
     // Get next record
     if (op->input->next(op->input)) {
@@ -3244,7 +4248,7 @@ int8_t nextProjection(embedDBOperator *op) {
             uint8_t col = cols[colIdx];
             uint8_t colSize = abs(inputSchema->columnSizes[col]);
             uint16_t srcColPos = getColOffsetFromSchema(inputSchema, col);
-            memcpy((int8_t *)op->recordBuffer + curColPos, (int8_t *)op->input->recordBuffer + srcColPos, colSize);
+            memcpy((int8_t*)op->recordBuffer + curColPos, (int8_t*)op->input->recordBuffer + srcColPos, colSize);
             curColPos += colSize;
         }
         return 1;
@@ -3253,7 +4257,7 @@ int8_t nextProjection(embedDBOperator *op) {
     }
 }
 
-void closeProjection(embedDBOperator *op) {
+void closeProjection(embedDBOperator* op) {
     op->input->close(op->input);
 
     embedDBFreeSchema(&op->schema);
@@ -3269,9 +4273,9 @@ void closeProjection(embedDBOperator *op) {
  * @param	numCols	How many columns will be in the final projection
  * @param	cols	The indexes of the columns to be outputted. Zero indexed. Column indexes must be strictly increasing i.e. columns must stay in the same order, can only remove columns from input
  */
-embedDBOperator *createProjectionOperator(embedDBOperator *input, uint8_t numCols, uint8_t *cols) {
+embedDBOperator* createProjectionOperator(embedDBOperator* input, uint8_t numCols, uint8_t* cols) {
     // Create state
-    uint8_t *state = malloc(numCols + 1);
+    uint8_t* state = malloc(numCols + 1);
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: malloc failed while creating Projection operator\n");
@@ -3281,7 +4285,7 @@ embedDBOperator *createProjectionOperator(embedDBOperator *input, uint8_t numCol
     state[0] = numCols;
     memcpy(state + 1, cols, numCols);
 
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: malloc failed while creating Projection operator\n");
@@ -3303,10 +4307,10 @@ embedDBOperator *createProjectionOperator(embedDBOperator *input, uint8_t numCol
 struct selectionInfo {
     int8_t colNum;
     int8_t operation;
-    void *compVal;
+    void* compVal;
 };
 
-void initSelection(embedDBOperator *op) {
+void initSelection(embedDBOperator* op) {
     if (op->input == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Projection operator needs an input operator\n");
@@ -3334,9 +4338,9 @@ void initSelection(embedDBOperator *op) {
     }
 }
 
-int8_t nextSelection(embedDBOperator *op) {
-    embedDBSchema *schema = op->input->schema;
-    struct selectionInfo *state = op->state;
+int8_t nextSelection(embedDBOperator* op) {
+    embedDBSchema* schema = op->input->schema;
+    struct selectionInfo* state = op->state;
 
     int8_t colNum = state->colNum;
     uint16_t colPos = getColOffsetFromSchema(schema, colNum);
@@ -3349,7 +4353,7 @@ int8_t nextSelection(embedDBOperator *op) {
     }
 
     while (op->input->next(op->input)) {
-        void *colData = (int8_t *)op->input->recordBuffer + colPos;
+        void* colData = (int8_t*)op->input->recordBuffer + colPos;
         if (compare(colData, operation, state->compVal, isSigned, colSize)) {
             memcpy(op->recordBuffer, op->input->recordBuffer, getRecordSizeFromSchema(op->schema));
             return 1;
@@ -3359,7 +4363,7 @@ int8_t nextSelection(embedDBOperator *op) {
     return 0;
 }
 
-void closeSelection(embedDBOperator *op) {
+void closeSelection(embedDBOperator* op) {
     op->input->close(op->input);
 
     embedDBFreeSchema(&op->schema);
@@ -3376,8 +4380,8 @@ void closeSelection(embedDBOperator *op) {
  * @param	operation	A constant representing which comparison operation to perform. (e.g. SELECT_GT, SELECT_EQ, etc)
  * @param	compVal		A pointer to the value to compare with. Make sure the size of this is the same number of bytes as is described in the schema
  */
-embedDBOperator *createSelectionOperator(embedDBOperator *input, int8_t colNum, int8_t operation, void *compVal) {
-    struct selectionInfo *state = malloc(sizeof(struct selectionInfo));
+embedDBOperator* createSelectionOperator(embedDBOperator* input, int8_t colNum, int8_t operation, void* compVal) {
+    struct selectionInfo* state = malloc(sizeof(struct selectionInfo));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating Selection operator\n");
@@ -3386,9 +4390,9 @@ embedDBOperator *createSelectionOperator(embedDBOperator *input, int8_t colNum, 
     }
     state->colNum = colNum;
     state->operation = operation;
-    memcpy(&state->compVal, &compVal, sizeof(void *));
+    memcpy(&state->compVal, &compVal, sizeof(void*));
 
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating Selection operator\n");
@@ -3406,7 +4410,7 @@ embedDBOperator *createSelectionOperator(embedDBOperator *input, int8_t colNum, 
     return op;
 }
 
-void initOrderBy(embedDBOperator *op) {
+void initOrderBy(embedDBOperator* op) {
     if (op == NULL || op->input == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: ORDER BY: NULL input operator\n");
@@ -3430,14 +4434,14 @@ void initOrderBy(embedDBOperator *op) {
         }
     }
 
-    ((sortData *)op->state)->readBuffer = malloc(PAGE_SIZE);
+    ((sortData*)op->state)->readBuffer = malloc(PAGE_SIZE);
 
     prepareSort(op);
 
     return;
 }
 
-int8_t nextOrderBy(embedDBOperator *op) {
+int8_t nextOrderBy(embedDBOperator* op) {
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: ORDER BY: NULL input operator\n");
@@ -3445,20 +4449,20 @@ int8_t nextOrderBy(embedDBOperator *op) {
         return 0;
     }
 
-    if (readNextRecord((sortData *)op->state, op->recordBuffer) != 0) {
+    if (readNextRecord((sortData*)op->state, op->recordBuffer) != 0) {
         return 0;
     }
 
     return 1;
 }
 
-void closeOrderBy(embedDBOperator *op) {
+void closeOrderBy(embedDBOperator* op) {
     op->input->close(op->input);
     embedDBFreeSchema(&op->schema);
 
-    closeSort(((sortData *)op->state)->fileIterator);
-    free(((sortData *)op->state)->readBuffer);
-    free(((sortData *)op->state)->fileIterator);
+    closeSort(((sortData*)op->state)->fileIterator);
+    free(((sortData*)op->state)->readBuffer);
+    free(((sortData*)op->state)->fileIterator);
 
     free(op->state);
     op->state = NULL;
@@ -3466,7 +4470,7 @@ void closeOrderBy(embedDBOperator *op) {
     op->recordBuffer = NULL;
 }
 
-embedDBOperator *createOrderByOperator(embedDBState *dbState, embedDBOperator *input, int8_t colNum, int32_t limit, int8_t (*compareFn)(void *a, void *b)) {
+embedDBOperator* createOrderByOperator(embedDBState* dbState, embedDBOperator* input, int8_t colNum, int32_t limit, int8_t (*compareFn)(void* a, void* b)) {
     if (input == NULL || dbState == NULL || compareFn == NULL || colNum < 0) {
 #ifdef PRINT_ERRORS
         printf("ERROR: ORDER BY: Invalid Input data\n");
@@ -3475,8 +4479,8 @@ embedDBOperator *createOrderByOperator(embedDBState *dbState, embedDBOperator *i
     }
 
     // Operator state
-    struct sortData *state = malloc(sizeof(struct sortData));
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+    struct sortData* state = malloc(sizeof(struct sortData));
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
 
     if (state == NULL || op == NULL) {
 #ifdef PRINT_ERRORS
@@ -3505,15 +4509,15 @@ embedDBOperator *createOrderByOperator(embedDBState *dbState, embedDBOperator *i
  * @brief	A private struct to hold the state of the aggregate operator
  */
 struct aggregateInfo {
-    int8_t (*groupfunc)(const void *lastRecord, const void *record);  // Function that determins if both records are in the same group
-    embedDBAggregateFunc *functions;                                  // An array of aggregate functions
+    int8_t (*groupfunc)(const void* lastRecord, const void* record);  // Function that determins if both records are in the same group
+    embedDBAggregateFunc* functions;                                  // An array of aggregate functions
     uint32_t functionsLength;                                         // The length of the functions array
-    void *lastRecordBuffer;                                           // Buffer for the last record read by input->next
+    void* lastRecordBuffer;                                           // Buffer for the last record read by input->next
     uint16_t bufferSize;                                              // Size of the input buffer (and lastRecordBuffer)
     int8_t isLastRecordUsable;                                        // Is the data in lastRecordBuffer usable for checking if the recently read record is in the same group? Is set to 0 at start, and also after the last record
 };
 
-void initAggregate(embedDBOperator *op) {
+void initAggregate(embedDBOperator* op) {
     if (op->input == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Aggregate operator needs an input operator\n");
@@ -3524,7 +4528,7 @@ void initAggregate(embedDBOperator *op) {
     // Init input
     op->input->init(op->input);
 
-    struct aggregateInfo *state = op->state;
+    struct aggregateInfo* state = op->state;
     state->isLastRecordUsable = 0;
 
     // Init output schema
@@ -3573,9 +4577,9 @@ void initAggregate(embedDBOperator *op) {
     }
 }
 
-int8_t nextAggregate(embedDBOperator *op) {
-    struct aggregateInfo *state = op->state;
-    embedDBOperator *input = op->input;
+int8_t nextAggregate(embedDBOperator* op) {
+    struct aggregateInfo* state = op->state;
+    embedDBOperator* input = op->input;
 
     // Reset each operator
     for (int i = 0; i < state->functionsLength; i++) {
@@ -3638,10 +4642,10 @@ int8_t nextAggregate(embedDBOperator *op) {
     return 1;
 }
 
-void closeAggregate(embedDBOperator *op) {
+void closeAggregate(embedDBOperator* op) {
     op->input->close(op->input);
     embedDBFreeSchema(&op->schema);
-    free(((struct aggregateInfo *)op->state)->lastRecordBuffer);
+    free(((struct aggregateInfo*)op->state)->lastRecordBuffer);
     free(op->state);
     op->state = NULL;
     free(op->recordBuffer);
@@ -3655,8 +4659,8 @@ void closeAggregate(embedDBOperator *op) {
  * @param	functions		An array of aggregate functions, each of which will be updated with each record read from the iterator
  * @param	functionsLength			The number of embedDBAggregateFuncs in @c functions
  */
-embedDBOperator *createAggregateOperator(embedDBOperator *input, int8_t (*groupfunc)(const void *lastRecord, const void *record), embedDBAggregateFunc *functions, uint32_t functionsLength) {
-    struct aggregateInfo *state = malloc(sizeof(struct aggregateInfo));
+embedDBOperator* createAggregateOperator(embedDBOperator* input, int8_t (*groupfunc)(const void* lastRecord, const void* record), embedDBAggregateFunc* functions, uint32_t functionsLength) {
+    struct aggregateInfo* state = malloc(sizeof(struct aggregateInfo));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating aggregate operator\n");
@@ -3669,7 +4673,7 @@ embedDBOperator *createAggregateOperator(embedDBOperator *input, int8_t (*groupf
     state->functionsLength = functionsLength;
     state->lastRecordBuffer = NULL;
 
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating aggregate operator\n");
@@ -3689,21 +4693,21 @@ embedDBOperator *createAggregateOperator(embedDBOperator *input, int8_t (*groupf
 }
 
 struct keyJoinInfo {
-    embedDBOperator *input2;
+    embedDBOperator* input2;
     int8_t firstCall;
 };
 
-void initKeyJoin(embedDBOperator *op) {
-    struct keyJoinInfo *state = op->state;
-    embedDBOperator *input1 = op->input;
-    embedDBOperator *input2 = state->input2;
+void initKeyJoin(embedDBOperator* op) {
+    struct keyJoinInfo* state = op->state;
+    embedDBOperator* input1 = op->input;
+    embedDBOperator* input2 = state->input2;
 
     // Init inputs
     input1->init(input1);
     input2->init(input2);
 
-    embedDBSchema *schema1 = input1->schema;
-    embedDBSchema *schema2 = input2->schema;
+    embedDBSchema* schema1 = input1->schema;
+    embedDBSchema* schema2 = input2->schema;
 
     // Check that join is compatible
     if (schema1->columnSizes[0] != schema2->columnSizes[0] || schema1->columnSizes[0] < 0 || schema2->columnSizes[0] < 0) {
@@ -3749,16 +4753,16 @@ void initKeyJoin(embedDBOperator *op) {
     state->firstCall = 1;
 }
 
-int8_t nextKeyJoin(embedDBOperator *op) {
-    struct keyJoinInfo *state = op->state;
-    embedDBOperator *input1 = op->input;
-    embedDBOperator *input2 = state->input2;
-    embedDBSchema *schema1 = input1->schema;
-    embedDBSchema *schema2 = input2->schema;
+int8_t nextKeyJoin(embedDBOperator* op) {
+    struct keyJoinInfo* state = op->state;
+    embedDBOperator* input1 = op->input;
+    embedDBOperator* input2 = state->input2;
+    embedDBSchema* schema1 = input1->schema;
+    embedDBSchema* schema2 = input2->schema;
 
     // We've already used this match
-    void *record1 = input1->recordBuffer;
-    void *record2 = input2->recordBuffer;
+    void* record1 = input1->recordBuffer;
+    void* record2 = input2->recordBuffer;
 
     int8_t colSize = abs(schema1->columnSizes[0]);
 
@@ -3800,7 +4804,7 @@ int8_t nextKeyJoin(embedDBOperator *op) {
             // Copy both records into the output
             uint16_t record1Size = getRecordSizeFromSchema(schema1);
             memcpy(op->recordBuffer, input1->recordBuffer, record1Size);
-            memcpy((int8_t *)op->recordBuffer + record1Size, input2->recordBuffer, getRecordSizeFromSchema(schema2));
+            memcpy((int8_t*)op->recordBuffer + record1Size, input2->recordBuffer, getRecordSizeFromSchema(schema2));
             return 1;
         }
         // Else keep advancing inputs until a match is found
@@ -3809,10 +4813,10 @@ int8_t nextKeyJoin(embedDBOperator *op) {
     return 0;
 }
 
-void closeKeyJoin(embedDBOperator *op) {
-    struct keyJoinInfo *state = op->state;
-    embedDBOperator *input1 = op->input;
-    embedDBOperator *input2 = state->input2;
+void closeKeyJoin(embedDBOperator* op) {
+    struct keyJoinInfo* state = op->state;
+    embedDBOperator* input1 = op->input;
+    embedDBOperator* input2 = state->input2;
     input1->close(input1);
     input2->close(input2);
 
@@ -3826,8 +4830,8 @@ void closeKeyJoin(embedDBOperator *op) {
 /**
  * @brief	Creates an operator for performing an equi-join on the keys (sorted and distinct) of two tables
  */
-embedDBOperator *createKeyJoinOperator(embedDBOperator *input1, embedDBOperator *input2) {
-    embedDBOperator *op = malloc(sizeof(embedDBOperator));
+embedDBOperator* createKeyJoinOperator(embedDBOperator* input1, embedDBOperator* input2) {
+    embedDBOperator* op = malloc(sizeof(embedDBOperator));
     if (op == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating join operator\n");
@@ -3835,7 +4839,7 @@ embedDBOperator *createKeyJoinOperator(embedDBOperator *input1, embedDBOperator 
         return NULL;
     }
 
-    struct keyJoinInfo *state = malloc(sizeof(struct keyJoinInfo));
+    struct keyJoinInfo* state = malloc(sizeof(struct keyJoinInfo));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to malloc while creating join operator\n");
@@ -3855,24 +4859,24 @@ embedDBOperator *createKeyJoinOperator(embedDBOperator *input1, embedDBOperator 
     return op;
 }
 
-void countReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
-    *(uint32_t *)aggFunc->state = 0;
+void countReset(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema) {
+    *(uint32_t*)aggFunc->state = 0;
 }
 
-void countAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const void *recordBuffer) {
-    (*(uint32_t *)aggFunc->state)++;
+void countAdd(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const void* recordBuffer) {
+    (*(uint32_t*)aggFunc->state)++;
 }
 
-void countCompute(embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchema, void *recordBuffer, const void *lastRecord) {
+void countCompute(embedDBAggregateFunc* aggFunc, embedDBSchema* outputSchema, void* recordBuffer, const void* lastRecord) {
     // Put count in record
-    memcpy((int8_t *)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), aggFunc->state, sizeof(uint32_t));
+    memcpy((int8_t*)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), aggFunc->state, sizeof(uint32_t));
 }
 
 /**
  * @brief	Creates an aggregate function to count the number of records in a group. To be used in combination with an embedDBOperator produced by createAggregateOperator
  */
-embedDBAggregateFunc *createCountAggregate() {
-    embedDBAggregateFunc *aggFunc = malloc(sizeof(embedDBAggregateFunc));
+embedDBAggregateFunc* createCountAggregate() {
+    embedDBAggregateFunc* aggFunc = malloc(sizeof(embedDBAggregateFunc));
     aggFunc->reset = countReset;
     aggFunc->add = countAdd;
     aggFunc->compute = countCompute;
@@ -3881,21 +4885,21 @@ embedDBAggregateFunc *createCountAggregate() {
     return aggFunc;
 }
 
-void sumReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
-    if (abs(inputSchema->columnSizes[*((uint8_t *)aggFunc->state + sizeof(int64_t))]) > 8) {
+void sumReset(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema) {
+    if (abs(inputSchema->columnSizes[*((uint8_t*)aggFunc->state + sizeof(int64_t))]) > 8) {
 #ifdef PRINT_ERRORS
         printf("WARNING: Can't use this sum function for columns bigger than 8 bytes\n");
 #endif
     }
-    *(int64_t *)aggFunc->state = 0;
+    *(int64_t*)aggFunc->state = 0;
 }
 
-void sumAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const void *recordBuffer) {
-    uint8_t colNum = *((uint8_t *)aggFunc->state + sizeof(int64_t));
+void sumAdd(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const void* recordBuffer) {
+    uint8_t colNum = *((uint8_t*)aggFunc->state + sizeof(int64_t));
     int8_t colSize = inputSchema->columnSizes[colNum];
     int8_t isSigned = embedDB_IS_COL_SIGNED(colSize);
-    colSize = min(abs(colSize), sizeof(int64_t));
-    void *colPos = (int8_t *)recordBuffer + getColOffsetFromSchema(inputSchema, colNum);
+    colSize = EMBEDDB_MIN(abs(colSize), sizeof(int64_t));
+    void* colPos = (int8_t*)recordBuffer + getColOffsetFromSchema(inputSchema, colNum);
     if (isSigned) {
         // Get val to sum from record
         int64_t val = 0;
@@ -3903,43 +4907,43 @@ void sumAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const voi
         // Extend two's complement sign to fill 64 bit number if val is negative
         int64_t sign = val & (128 << ((colSize - 1) * 8));
         if (sign != 0) {
-            memset(((int8_t *)(&val)) + colSize, 0xff, sizeof(int64_t) - colSize);
+            memset(((int8_t*)(&val)) + colSize, 0xff, sizeof(int64_t) - colSize);
         }
-        (*(int64_t *)aggFunc->state) += val;
+        (*(int64_t*)aggFunc->state) += val;
     } else {
         uint64_t val = 0;
         memcpy(&val, colPos, colSize);
-        (*(uint64_t *)aggFunc->state) += val;
+        (*(uint64_t*)aggFunc->state) += val;
     }
 }
 
-void sumCompute(embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchema, void *recordBuffer, const void *lastRecord) {
+void sumCompute(embedDBAggregateFunc* aggFunc, embedDBSchema* outputSchema, void* recordBuffer, const void* lastRecord) {
     // Put count in record
-    memcpy((int8_t *)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), aggFunc->state, sizeof(int64_t));
+    memcpy((int8_t*)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), aggFunc->state, sizeof(int64_t));
 }
 
 /**
  * @brief	Creates an aggregate function to sum a column over a group. To be used in combination with an embedDBOperator produced by createAggregateOperator. Column must be no bigger than 8 bytes.
  * @param	colNum	The index (zero-indexed) of the column which you want to sum. Column must be <= 8 bytes
  */
-embedDBAggregateFunc *createSumAggregate(uint8_t colNum) {
-    embedDBAggregateFunc *aggFunc = malloc(sizeof(embedDBAggregateFunc));
+embedDBAggregateFunc* createSumAggregate(uint8_t colNum) {
+    embedDBAggregateFunc* aggFunc = malloc(sizeof(embedDBAggregateFunc));
     aggFunc->reset = sumReset;
     aggFunc->add = sumAdd;
     aggFunc->compute = sumCompute;
     aggFunc->state = malloc(sizeof(int8_t) + sizeof(int64_t));
-    *((uint8_t *)aggFunc->state + sizeof(int64_t)) = colNum;
+    *((uint8_t*)aggFunc->state + sizeof(int64_t)) = colNum;
     aggFunc->colSize = -8;
     return aggFunc;
 }
 
 struct minMaxState {
     uint8_t colNum;  // Which column of input to use
-    void *current;   // The value currently regarded as the min/max
+    void* current;   // The value currently regarded as the min/max
 };
 
-void minReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
-    struct minMaxState *state = aggFunc->state;
+void minReset(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema) {
+    struct minMaxState* state = aggFunc->state;
     int8_t colSize = inputSchema->columnSizes[state->colNum];
     if (aggFunc->colSize != colSize) {
 #ifdef PRINT_ERRORS
@@ -3951,24 +4955,24 @@ void minReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
     memset(state->current, 0xff, colSize);
     if (isSigned) {
         // If the number is signed, flip MSB else it will read as -1, not MAX_INT
-        memset((int8_t *)state->current + colSize - 1, 0x7f, 1);
+        memset((int8_t*)state->current + colSize - 1, 0x7f, 1);
     }
 }
 
-void minAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const void *record) {
-    struct minMaxState *state = aggFunc->state;
+void minAdd(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const void* record) {
+    struct minMaxState* state = aggFunc->state;
     int8_t colSize = inputSchema->columnSizes[state->colNum];
     int8_t isSigned = embedDB_IS_COL_SIGNED(colSize);
     colSize = abs(colSize);
-    void *newValue = (int8_t *)record + getColOffsetFromSchema(inputSchema, state->colNum);
+    void* newValue = (int8_t*)record + getColOffsetFromSchema(inputSchema, state->colNum);
     if (compare(newValue, SELECT_LT, state->current, isSigned, colSize)) {
         memcpy(state->current, newValue, colSize);
     }
 }
 
-void minMaxCompute(embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchema, void *recordBuffer, const void *lastRecord) {
+void minMaxCompute(embedDBAggregateFunc* aggFunc, embedDBSchema* outputSchema, void* recordBuffer, const void* lastRecord) {
     // Put count in record
-    memcpy((int8_t *)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), ((struct minMaxState *)aggFunc->state)->current, abs(outputSchema->columnSizes[aggFunc->colNum]));
+    memcpy((int8_t*)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum), ((struct minMaxState*)aggFunc->state)->current, abs(outputSchema->columnSizes[aggFunc->colNum]));
 }
 
 /**
@@ -3976,15 +4980,15 @@ void minMaxCompute(embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchema, v
  * @param	colNum	The zero-indexed column to find the min of
  * @param	colSize	The size, in bytes, of the column to find the min of. Negative number represents a signed number, positive is unsigned.
  */
-embedDBAggregateFunc *createMinAggregate(uint8_t colNum, int8_t colSize) {
-    embedDBAggregateFunc *aggFunc = malloc(sizeof(embedDBAggregateFunc));
+embedDBAggregateFunc* createMinAggregate(uint8_t colNum, int8_t colSize) {
+    embedDBAggregateFunc* aggFunc = malloc(sizeof(embedDBAggregateFunc));
     if (aggFunc == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating min aggregate function\n");
 #endif
         return NULL;
     }
-    struct minMaxState *state = malloc(sizeof(struct minMaxState));
+    struct minMaxState* state = malloc(sizeof(struct minMaxState));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating min aggregate function\n");
@@ -4008,8 +5012,8 @@ embedDBAggregateFunc *createMinAggregate(uint8_t colNum, int8_t colSize) {
     return aggFunc;
 }
 
-void maxReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
-    struct minMaxState *state = aggFunc->state;
+void maxReset(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema) {
+    struct minMaxState* state = aggFunc->state;
     int8_t colSize = inputSchema->columnSizes[state->colNum];
     if (aggFunc->colSize != colSize) {
 #ifdef PRINT_ERRORS
@@ -4021,16 +5025,16 @@ void maxReset(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
     memset(state->current, 0, colSize);
     if (isSigned) {
         // If the number is signed, flip MSB else it will read as 0, not MIN_INT
-        memset((int8_t *)state->current + colSize - 1, 0x80, 1);
+        memset((int8_t*)state->current + colSize - 1, 0x80, 1);
     }
 }
 
-void maxAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const void *record) {
-    struct minMaxState *state = aggFunc->state;
+void maxAdd(embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const void* record) {
+    struct minMaxState* state = aggFunc->state;
     int8_t colSize = inputSchema->columnSizes[state->colNum];
     int8_t isSigned = embedDB_IS_COL_SIGNED(colSize);
     colSize = abs(colSize);
-    void *newValue = (int8_t *)record + getColOffsetFromSchema(inputSchema, state->colNum);
+    void* newValue = (int8_t*)record + getColOffsetFromSchema(inputSchema, state->colNum);
     if (compare(newValue, SELECT_GT, state->current, isSigned, colSize)) {
         memcpy(state->current, newValue, colSize);
     }
@@ -4041,15 +5045,15 @@ void maxAdd(embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const voi
  * @param	colNum	The zero-indexed column to find the max of
  * @param	colSize	The size, in bytes, of the column to find the max of. Negative number represents a signed number, positive is unsigned.
  */
-embedDBAggregateFunc *createMaxAggregate(uint8_t colNum, int8_t colSize) {
-    embedDBAggregateFunc *aggFunc = malloc(sizeof(embedDBAggregateFunc));
+embedDBAggregateFunc* createMaxAggregate(uint8_t colNum, int8_t colSize) {
+    embedDBAggregateFunc* aggFunc = malloc(sizeof(embedDBAggregateFunc));
     if (aggFunc == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating max aggregate function\n");
 #endif
         return NULL;
     }
-    struct minMaxState *state = malloc(sizeof(struct minMaxState));
+    struct minMaxState* state = malloc(sizeof(struct minMaxState));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating max aggregate function\n");
@@ -4080,17 +5084,17 @@ struct avgState {
     double sum;          // Sum of records seen in group so far
 };
 
-void avgReset(struct embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema) {
-    struct avgState *state = aggFunc->state;
+void avgReset(struct embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema) {
+    struct avgState* state = aggFunc->state;
     state->colType = inputSchema->columnTypes[state->colNum];
     state->count = 0;
     state->sum = 0.0;
 }
 
-void avgAdd(struct embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, const void *record) {
-    struct avgState *state = aggFunc->state;
+void avgAdd(struct embedDBAggregateFunc* aggFunc, embedDBSchema* inputSchema, const void* record) {
+    struct avgState* state = aggFunc->state;
     uint8_t colNum = state->colNum;
-    void *colPos = (int8_t *)record + getColOffsetFromSchema(inputSchema, colNum);
+    void* colPos = (int8_t*)record + getColOffsetFromSchema(inputSchema, colNum);
     switch (state->colType) {
         case embedDB_COLUMN_INT32: {
             int32_t val;
@@ -4137,13 +5141,13 @@ void avgAdd(struct embedDBAggregateFunc *aggFunc, embedDBSchema *inputSchema, co
     state->count++;
 }
 
-void avgCompute(struct embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchema, void *recordBuffer, const void *lastRecord) {
-    struct avgState *state = aggFunc->state;
+void avgCompute(struct embedDBAggregateFunc* aggFunc, embedDBSchema* outputSchema, void* recordBuffer, const void* lastRecord) {
+    struct avgState* state = aggFunc->state;
     if (state->count == 0) {
         return;  // Avoid division by zero
     }
 
-    void *outputPos = (int8_t *)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum);
+    void* outputPos = (int8_t*)recordBuffer + getColOffsetFromSchema(outputSchema, aggFunc->colNum);
 
     switch (state->colType) {
         case embedDB_COLUMN_INT32:
@@ -4173,15 +5177,15 @@ void avgCompute(struct embedDBAggregateFunc *aggFunc, embedDBSchema *outputSchem
  * @param	colNum			Zero-indexed column to take average of
  * @param	outputFloatSize	Size of float to output. Must be either 4 (float) or 8 (double)
  */
-embedDBAggregateFunc *createAvgAggregate(uint8_t colNum, int8_t outputFloatSize) {
-    embedDBAggregateFunc *aggFunc = malloc(sizeof(embedDBAggregateFunc));
+embedDBAggregateFunc* createAvgAggregate(uint8_t colNum, int8_t outputFloatSize) {
+    embedDBAggregateFunc* aggFunc = malloc(sizeof(embedDBAggregateFunc));
     if (aggFunc == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating avg aggregate function\n");
 #endif
         return NULL;
     }
-    struct avgState *state = malloc(sizeof(struct avgState));
+    struct avgState* state = malloc(sizeof(struct avgState));
     if (state == NULL) {
 #ifdef PRINT_ERRORS
         printf("ERROR: Failed to allocate while creating avg aggregate function\n");
@@ -4213,7 +5217,7 @@ embedDBAggregateFunc *createAvgAggregate(uint8_t colNum, int8_t outputFloatSize)
 /**
  * @brief	Completely free a chain of functions recursively after it's already been closed.
  */
-void embedDBFreeOperatorRecursive(embedDBOperator **op) {
+void embedDBFreeOperatorRecursive(embedDBOperator** op) {
     if ((*op)->input != NULL) {
         embedDBFreeOperatorRecursive(&(*op)->input);
     }
@@ -4272,10 +5276,10 @@ void embedDBFreeOperatorRecursive(embedDBOperator **op) {
 /******************************************************************************/
 
 /* A bitmap with 8 buckets (bits). Range 0 to 100. */
-void updateBitmapInt8(void *data, void *bm) {
+void updateBitmapInt8(void* data, void* bm) {
     // Note: Assuming int key is right at the start of the data record
-    int32_t val = *((int16_t *)data);
-    uint8_t *bmval = (uint8_t *)bm;
+    int32_t val = *((int16_t*)data);
+    uint8_t* bmval = (uint8_t*)bm;
 
     if (val < 10)
         *bmval = *bmval | 128;
@@ -4296,9 +5300,9 @@ void updateBitmapInt8(void *data, void *bm) {
 }
 
 /* A bitmap with 8 buckets (bits). Range 0 to 100. Build bitmap based on min and max value. */
-void buildBitmapInt8FromRange(void *min, void *max, void *bm) {
+void buildBitmapInt8FromRange(void* min, void* max, void* bm) {
     if (min == NULL && max == NULL) {
-        *(uint8_t *)bm = 255; /* Everything */
+        *(uint8_t*)bm = 255; /* Everything */
     } else {
         uint8_t minMap = 0, maxMap = 0;
         if (min != NULL) {
@@ -4306,7 +5310,7 @@ void buildBitmapInt8FromRange(void *min, void *max, void *bm) {
             // Turn on all bits below the bit for min value (cause the lsb are for the higher values)
             minMap = minMap | (minMap - 1);
             if (max == NULL) {
-                *(uint8_t *)bm = minMap;
+                *(uint8_t*)bm = minMap;
                 return;
             }
         }
@@ -4315,16 +5319,16 @@ void buildBitmapInt8FromRange(void *min, void *max, void *bm) {
             // Turn on all bits above the bit for max value (cause the msb are for the lower values)
             maxMap = ~(maxMap - 1);
             if (min == NULL) {
-                *(uint8_t *)bm = maxMap;
+                *(uint8_t*)bm = maxMap;
                 return;
             }
         }
-        *(uint8_t *)bm = minMap & maxMap;
+        *(uint8_t*)bm = minMap & maxMap;
     }
 }
 
-int8_t inBitmapInt8(void *data, void *bm) {
-    uint8_t *bmval = (uint8_t *)bm;
+int8_t inBitmapInt8(void* data, void* bm) {
+    uint8_t* bmval = (uint8_t*)bm;
 
     uint8_t tmpbm = 0;
     updateBitmapInt8(data, &tmpbm);
@@ -4334,9 +5338,9 @@ int8_t inBitmapInt8(void *data, void *bm) {
 }
 
 /* A 16-bit bitmap on a 32-bit int value */
-void updateBitmapInt16(void *data, void *bm) {
-    int32_t val = *((int32_t *)data);
-    uint16_t *bmval = (uint16_t *)bm;
+void updateBitmapInt16(void* data, void* bm) {
+    int32_t val = *((int32_t*)data);
+    uint16_t* bmval = (uint16_t*)bm;
 
     /* Using a demo range of 0 to 100 */
     // int16_t stepSize = 100 / 15;
@@ -4353,8 +5357,8 @@ void updateBitmapInt16(void *data, void *bm) {
     *bmval = *bmval | num;
 }
 
-int8_t inBitmapInt16(void *data, void *bm) {
-    uint16_t *bmval = (uint16_t *)bm;
+int8_t inBitmapInt16(void* data, void* bm) {
+    uint16_t* bmval = (uint16_t*)bm;
 
     uint16_t tmpbm = 0;
     updateBitmapInt16(data, &tmpbm);
@@ -4370,9 +5374,9 @@ int8_t inBitmapInt16(void *data, void *bm) {
  * @param	max		maximum value (may be NULL)
  * @param	bm		bitmap created
  */
-void buildBitmapInt16FromRange(void *min, void *max, void *bm) {
+void buildBitmapInt16FromRange(void* min, void* max, void* bm) {
     if (min == NULL && max == NULL) {
-        *(uint16_t *)bm = 65535; /* Everything */
+        *(uint16_t*)bm = 65535; /* Everything */
         return;
     } else {
         uint16_t minMap = 0, maxMap = 0;
@@ -4381,7 +5385,7 @@ void buildBitmapInt16FromRange(void *min, void *max, void *bm) {
             // Turn on all bits below the bit for min value (cause the lsb are for the higher values)
             minMap = minMap | (minMap - 1);
             if (max == NULL) {
-                *(uint16_t *)bm = minMap;
+                *(uint16_t*)bm = minMap;
                 return;
             }
         }
@@ -4390,17 +5394,17 @@ void buildBitmapInt16FromRange(void *min, void *max, void *bm) {
             // Turn on all bits above the bit for max value (cause the msb are for the lower values)
             maxMap = ~(maxMap - 1);
             if (min == NULL) {
-                *(uint16_t *)bm = maxMap;
+                *(uint16_t*)bm = maxMap;
                 return;
             }
         }
-        *(uint16_t *)bm = minMap & maxMap;
+        *(uint16_t*)bm = minMap & maxMap;
     }
 }
 
 /* A 64-bit bitmap on a 32-bit int value */
-void updateBitmapInt64(void *data, void *bm) {
-    int32_t val = *((int32_t *)data);
+void updateBitmapInt64(void* data, void* bm) {
+    int32_t val = *((int32_t*)data);
 
     int16_t stepSize = 10;  // Temperature data in F. Scaled by 10. */
     int32_t current = 320;
@@ -4415,11 +5419,11 @@ void updateBitmapInt64(void *data, void *bm) {
     int8_t offset = count / 8;
     b = b >> (count & 7);
 
-    *((char *)((char *)bm + offset)) = *((char *)((char *)bm + offset)) | b;
+    *((char*)((char*)bm + offset)) = *((char*)((char*)bm + offset)) | b;
 }
 
-int8_t inBitmapInt64(void *data, void *bm) {
-    uint64_t *bmval = (uint64_t *)bm;
+int8_t inBitmapInt64(void* data, void* bm) {
+    uint64_t* bmval = (uint64_t*)bm;
 
     uint64_t tmpbm = 0;
     updateBitmapInt64(data, &tmpbm);
@@ -4435,9 +5439,9 @@ int8_t inBitmapInt64(void *data, void *bm) {
  * @param	max		maximum value (may be NULL)
  * @param	bm		bitmap created
  */
-void buildBitmapInt64FromRange(void *min, void *max, void *bm) {
+void buildBitmapInt64FromRange(void* min, void* max, void* bm) {
     if (min == NULL && max == NULL) {
-        *(uint64_t *)bm = UINT64_MAX; /* Everything */
+        *(uint64_t*)bm = UINT64_MAX; /* Everything */
         return;
     } else {
         uint64_t minMap = 0, maxMap = 0;
@@ -4446,7 +5450,7 @@ void buildBitmapInt64FromRange(void *min, void *max, void *bm) {
             // Turn on all bits below the bit for min value (cause the lsb are for the higher values)
             minMap = minMap | (minMap - 1);
             if (max == NULL) {
-                *(uint64_t *)bm = minMap;
+                *(uint64_t*)bm = minMap;
                 return;
             }
         }
@@ -4455,15 +5459,15 @@ void buildBitmapInt64FromRange(void *min, void *max, void *bm) {
             // Turn on all bits above the bit for max value (cause the msb are for the lower values)
             maxMap = ~(maxMap - 1);
             if (min == NULL) {
-                *(uint64_t *)bm = maxMap;
+                *(uint64_t*)bm = maxMap;
                 return;
             }
         }
-        *(uint64_t *)bm = minMap & maxMap;
+        *(uint64_t*)bm = minMap & maxMap;
     }
 }
 
-int8_t int32Comparator(void *a, void *b) {
+int8_t int32Comparator(void* a, void* b) {
     int32_t i1, i2;
     memcpy(&i1, a, sizeof(int32_t));
     memcpy(&i2, b, sizeof(int32_t));
@@ -4475,7 +5479,7 @@ int8_t int32Comparator(void *a, void *b) {
     return 0;
 }
 
-int8_t int64Comparator(void *a, void *b) {
+int8_t int64Comparator(void* a, void* b) {
     int64_t i1, i2;
     memcpy(&i1, a, sizeof(int64_t));
     memcpy(&i2, b, sizeof(int64_t));
@@ -4487,14 +5491,14 @@ int8_t int64Comparator(void *a, void *b) {
     return 0;
 }
 
-int8_t floatComparator(void *a, void *b) {
+int8_t floatComparator(void* a, void* b) {
     float f1, f2;
     memcpy(&f1, a, sizeof(float));
     memcpy(&f2, b, sizeof(float));
     return (f1 > f2) - (f1 < f2);
 }
 
-int8_t doubleComparator(void *a, void *b) {
+int8_t doubleComparator(void* a, void* b) {
     double f1, f2;
     memcpy(&f1, a, sizeof(double));
     memcpy(&f2, b, sizeof(double));
@@ -4502,13 +5506,13 @@ int8_t doubleComparator(void *a, void *b) {
 }
 /************************************************************activeRules.c************************************************************/
 
-activeRule *IF(activeRule *rule, uint8_t colNum, ActiveQueryType type) {
+activeRule* IF(activeRule* rule, uint8_t colNum, ActiveQueryType type) {
     rule->type = type;
     rule->colNum = colNum;
     return rule;
 }
 
-activeRule *IFCustom(activeRule *rule, uint8_t colNum, void *(*executeCustom)(activeRule *rule, void *key), CustomReturnType returnType) {
+activeRule* IFCustom(activeRule* rule, uint8_t colNum, void* (*executeCustom)(activeRule* rule, void* key), CustomReturnType returnType) {
     rule->type = GET_CUSTOM;
     rule->colNum = colNum;
     rule->executeCustom = executeCustom;
@@ -4516,30 +5520,30 @@ activeRule *IFCustom(activeRule *rule, uint8_t colNum, void *(*executeCustom)(ac
     return rule;
 }
 
-activeRule *is(activeRule *rule, SelectOperation operation, void *threshold) {
+activeRule* is(activeRule* rule, SelectOperation operation, void* threshold) {
     rule->operation = operation;
     rule->threshold = threshold;
     return rule;
 }
 
-activeRule *ofLast(activeRule *rule, void *numLastEntries) {
+activeRule* ofLast(activeRule* rule, void* numLastEntries) {
     rule->numLastEntries = numLastEntries;
     return rule;
 }
 
-activeRule *where(activeRule *rule, void *minData, void *maxData) {
+activeRule* where(activeRule* rule, void* minData, void* maxData) {
     rule->minData = minData;
     rule->maxData = maxData;
     return rule;
 }
 
-activeRule *then(activeRule *rule, void (*callback)(void *aggregateValue, void *currentValue, void *context)) {
+activeRule* then(activeRule* rule, void (*callback)(void* aggregateValue, void* currentValue, void* context)) {
     rule->callback = callback;
     return rule;
 }
 
-activeRule *createActiveRule(embedDBSchema *schema, void *context) {
-    activeRule *rule = (activeRule *)malloc(sizeof(activeRule));
+activeRule* createActiveRule(embedDBSchema* schema, void* context) {
+    activeRule* rule = (activeRule*)malloc(sizeof(activeRule));
     if (rule != NULL) {
         rule->minData = NULL;  // Default to no min data
         rule->maxData = NULL;  // Default to no max data
@@ -4556,7 +5560,7 @@ activeRule *createActiveRule(embedDBSchema *schema, void *context) {
     return rule;
 }
 
-void executeRules(embedDBState *state, void *key, void *data) {
+void executeRules(embedDBState* state, void* key, void* data) {
     for (int i = 0; i < state->numRules; i++) {
         if (state->rules[i]->enabled == false) {
             continue;  // Skip disabled rules
@@ -4580,12 +5584,12 @@ void executeRules(embedDBState *state, void *key, void *data) {
     }
 }
 
-float GetAvg(embedDBState *state, activeRule *rule, void *key) {
-    void **allocatedValues;
-    embedDBOperator *op = createOperator(state, rule, &allocatedValues, key);
+float GetAvg(embedDBState* state, activeRule* rule, void* key) {
+    void** allocatedValues;
+    embedDBOperator* op = createOperator(state, rule, &allocatedValues, key);
 
-    void *recordBuffer = op->recordBuffer;
-    float *C1 = (float *)((int8_t *)recordBuffer + 0);
+    void* recordBuffer = op->recordBuffer;
+    float* C1 = (float*)((int8_t*)recordBuffer + 0);
     // Print as csv
     exec(op);
     float avg = *C1;
@@ -4599,12 +5603,12 @@ float GetAvg(embedDBState *state, activeRule *rule, void *key) {
     return avg;
 }
 
-int32_t GetMinMax32(embedDBState *state, activeRule *rule, void *key) {
-    void **allocatedValues;
-    embedDBOperator *op = createOperator(state, rule, &allocatedValues, key);
+int32_t GetMinMax32(embedDBState* state, activeRule* rule, void* key) {
+    void** allocatedValues;
+    embedDBOperator* op = createOperator(state, rule, &allocatedValues, key);
 
-    void *recordBuffer = op->recordBuffer;
-    int32_t *C1 = (int32_t *)((int8_t *)recordBuffer + 0);
+    void* recordBuffer = op->recordBuffer;
+    int32_t* C1 = (int32_t*)((int8_t*)recordBuffer + 0);
     // Print as csv
     exec(op);
     int32_t minmax = *C1;
@@ -4618,12 +5622,12 @@ int32_t GetMinMax32(embedDBState *state, activeRule *rule, void *key) {
     return minmax;
 }
 
-int64_t GetMinMax64(embedDBState *state, activeRule *rule, void *key) {
-    void **allocatedValues;
-    embedDBOperator *op = createOperator(state, rule, &allocatedValues, key);
+int64_t GetMinMax64(embedDBState* state, activeRule* rule, void* key) {
+    void** allocatedValues;
+    embedDBOperator* op = createOperator(state, rule, &allocatedValues, key);
 
-    void *recordBuffer = op->recordBuffer;
-    int64_t *C1 = (int64_t *)((int8_t *)recordBuffer + 0);
+    void* recordBuffer = op->recordBuffer;
+    int64_t* C1 = (int64_t*)((int8_t*)recordBuffer + 0);
     // Print as csv
     exec(op);
     int64_t minmax = *C1;
@@ -4637,18 +5641,18 @@ int64_t GetMinMax64(embedDBState *state, activeRule *rule, void *key) {
     return minmax;
 }
 
-embedDBOperator *createOperator(embedDBState *state, activeRule *rule, void ***allocatedValues, void *key) {
-    embedDBIterator *it = (embedDBIterator *)malloc(sizeof(embedDBIterator));
+embedDBOperator* createOperator(embedDBState* state, activeRule* rule, void*** allocatedValues, void* key) {
+    embedDBIterator* it = (embedDBIterator*)malloc(sizeof(embedDBIterator));
     if (state->keySize == 4) {
-        uint32_t minKeyVal = *(uint32_t *)key - (*(uint32_t *)rule->numLastEntries - 1);
-        uint32_t *minKeyPtr = (uint32_t *)malloc(sizeof(uint32_t));
+        uint32_t minKeyVal = *(uint32_t*)key - (*(uint32_t*)rule->numLastEntries - 1);
+        uint32_t* minKeyPtr = (uint32_t*)malloc(sizeof(uint32_t));
         if (minKeyPtr != NULL) {
             *minKeyPtr = minKeyVal;
             it->minKey = minKeyPtr;
         }
     } else if (state->keySize == 8) {
-        uint64_t minKeyVal = *(uint64_t *)key - (*(uint64_t *)rule->numLastEntries - 1);
-        uint64_t *minKeyPtr = (uint64_t *)malloc(sizeof(uint64_t));
+        uint64_t minKeyVal = *(uint64_t*)key - (*(uint64_t*)rule->numLastEntries - 1);
+        uint64_t* minKeyPtr = (uint64_t*)malloc(sizeof(uint64_t));
         if (minKeyPtr != NULL) {
             *minKeyPtr = minKeyVal;
             it->minKey = minKeyPtr;
@@ -4665,9 +5669,9 @@ embedDBOperator *createOperator(embedDBState *state, activeRule *rule, void ***a
     it->maxData = rule->maxData;
     embedDBInitIterator(state, it);
 
-    embedDBOperator *scanOp = createTableScanOperator(state, it, rule->schema);
+    embedDBOperator* scanOp = createTableScanOperator(state, it, rule->schema);
 
-    embedDBAggregateFunc *aggFunc = NULL;
+    embedDBAggregateFunc* aggFunc = NULL;
 
     switch (rule->type) {
         case GET_AVG:
@@ -4685,25 +5689,25 @@ embedDBOperator *createOperator(embedDBState *state, activeRule *rule, void ***a
 #endif
     }
 
-    embedDBAggregateFunc *aggFuncs = (embedDBAggregateFunc *)malloc(1 * sizeof(embedDBAggregateFunc));
+    embedDBAggregateFunc* aggFuncs = (embedDBAggregateFunc*)malloc(1 * sizeof(embedDBAggregateFunc));
     aggFuncs[0] = *aggFunc;
-    embedDBOperator *aggOp = createAggregateOperator(scanOp, groupFunction, aggFuncs, 1);
+    embedDBOperator* aggOp = createAggregateOperator(scanOp, groupFunction, aggFuncs, 1);
     aggOp->init(aggOp);
 
     free(aggFunc);
 
-    *allocatedValues = (void **)malloc(2 * sizeof(void *));
-    ((void **)*allocatedValues)[0] = it;
-    ((void **)*allocatedValues)[1] = aggFuncs;
+    *allocatedValues = (void**)malloc(2 * sizeof(void*));
+    ((void**)*allocatedValues)[0] = it;
+    ((void**)*allocatedValues)[1] = aggFuncs;
 
     return aggOp;
 }
 
-int8_t groupFunction(const void *lastRecord, const void *record) {
+int8_t groupFunction(const void* lastRecord, const void* record) {
     return 1;
 }
 
-void executeComparison(activeRule *rule, void *aggregateValue, Comparator comparator, void *data) {
+void executeComparison(activeRule* rule, void* aggregateValue, Comparator comparator, void* data) {
     int8_t comparisonResult = comparator(aggregateValue, rule->threshold);
 
     switch (rule->operation) {
@@ -4732,12 +5736,12 @@ void executeComparison(activeRule *rule, void *aggregateValue, Comparator compar
     }
 }
 
-void handleGetAvg(embedDBState *state, activeRule *rule, void *key, void *data) {
+void handleGetAvg(embedDBState* state, activeRule* rule, void* key, void* data) {
     float avg = GetAvg(state, rule, key);
     executeComparison(rule, &avg, floatComparator, data);
 }
 
-void handleGetMinMax(embedDBState *state, activeRule *rule, void *key, void *data) {
+void handleGetMinMax(embedDBState* state, activeRule* rule, void* key, void* data) {
     int columnSize = abs(rule->schema->columnSizes[rule->colNum]);
 
     if (columnSize == 4) {  // 32-bit integer
@@ -4753,8 +5757,8 @@ void handleGetMinMax(embedDBState *state, activeRule *rule, void *key, void *dat
     }
 }
 
-void handleCustomQuery(embedDBState *state, activeRule *rule, void *key, void *data) {
-    void *result = rule->executeCustom(rule, key);
+void handleCustomQuery(embedDBState* state, activeRule* rule, void* key, void* data) {
+    void* result = rule->executeCustom(rule, key);
     switch (rule->returnType) {
         case DBINT32:
             executeComparison(rule, result, int32Comparator, data);
@@ -4830,16 +5834,16 @@ void handleCustomQuery(embedDBState *state, activeRule *rule, void *key, void *d
 /**
  * Prints the contents of the heap. Used for debugging.
  */
-void print_heap(char *buffer, int32_t heap_start_offset, int heap_size, int list_size, external_sort_t *es) {
+void print_heap(char* buffer, int32_t heap_start_offset, int heap_size, int list_size, external_sort_t* es) {
     // Prints the heap
     int32_t aa;
-    char *addr;
+    char* addr;
     int j;
     for (aa = 0; aa < 1; aa++) {
         addr = buffer + heap_start_offset;
         debug_log("heap: ");
         for (j = 0; j < heap_size; j++)
-            debug_log(" %d", *(int32_t *)(addr - j * es->record_size + es->key_offset));
+            debug_log(" %d", *(int32_t*)(addr - j * es->record_size + es->key_offset));
         debug_log("| ");
     }
     debug_log("   ");
@@ -4849,7 +5853,7 @@ void print_heap(char *buffer, int32_t heap_start_offset, int heap_size, int list
         addr = buffer + es->page_size;
         debug_log("list: ");
         for (j = 0; j < list_size; j++)
-            debug_log(" %d", *(int32_t *)(addr + j * es->record_size + es->key_offset));
+            debug_log(" %d", *(int32_t*)(addr + j * es->record_size + es->key_offset));
         debug_log("| ");
     }
     debug_log("\n");
@@ -4885,25 +5889,25 @@ void print_heap(char *buffer, int32_t heap_start_offset, int heap_size, int list
                 (writes over twice as expensive) then value is 25.
 */
 int adaptive_sort(
-    uint8_t (*iterator)(void *state, void *buffer),
-    void *iteratorState,
-    void *tupleBuffer,
-    void *outputFile,
-    char *buffer,
+    uint8_t (*iterator)(void* state, void* buffer),
+    void* iteratorState,
+    void* tupleBuffer,
+    void* outputFile,
+    char* buffer,
     int bufferSizeInBlocks,
-    external_sort_t *es,
-    long *resultFilePtr,
-    metrics_t *metric,
-    int8_t (*compareFn)(void *a, void *b),
+    external_sort_t* es,
+    long* resultFilePtr,
+    metrics_t* metric,
+    int8_t (*compareFn)(void* a, void* b),
     int8_t runGenOnly,
     int8_t writeToReadRatio,
-    void *sortData) {
+    void* sortData) {
     int16_t tuplesPerPage = (es->page_size - es->headerSize) / es->record_size;
     es->compare_fcn = compareFn;
     long lastWritePos = 0;
     int16_t i, status;
     int32_t numSublist = 0;
-    void *addr;
+    void* addr;
     int8_t startNewSublist = 0;
     int32_t numShiftOutOutput = 0, numShiftIntoOutput = 0, numShiftOtherBlock = 0;
     int16_t cpuPenalty = 3;
@@ -4924,7 +5928,7 @@ int adaptive_sort(
         ms.buffer = buffer;
         ms.iteratorState = iteratorState;
         ms.memoryAvailable = bufferSizeInBlocks * es->page_size;
-        ms.num_records = ((file_iterator_state_t *)iteratorState)->totalRecords;
+        ms.num_records = ((file_iterator_state_t*)iteratorState)->totalRecords;
 
         init_MinSort(&ms, es, metric, compareFn);
         avgDistinct = 16;
@@ -4950,24 +5954,24 @@ int adaptive_sort(
             int16_t count = 0;
             int32_t blockIndex = 0;
             int16_t values_per_page = (es->page_size - es->headerSize) / es->record_size;
-            char *outputBuffer = buffer + es->page_size;
+            char* outputBuffer = buffer + es->page_size;
 
             // Main sorting loop for min sort: fetches and writes sorted records in blocks
-            while (next_MinSort(&ms, es, (char *)(outputBuffer + count * es->record_size + es->headerSize), metric, compareFn) != NULL) {
+            while (next_MinSort(&ms, es, (char*)(outputBuffer + count * es->record_size + es->headerSize), metric, compareFn) != NULL) {
                 // Store record in block (already done during call to next)
                 // buf = (void *)(outputBuffer+count*es->record_size+es->headerSize);
                 count++;
 
                 // When a block is full, write it to the output file
                 if (count == values_per_page) {
-                    *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-                    *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+                    *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+                    *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
 #ifdef DEBUG
                     debug_log("Writing page adaptive sort: blockIndex=%d, count=%d, filePosition=%ld\n",
                               blockIndex, count, lastWritePos / PAGE_SIZE);
 #endif
                     // Write block to the ouput file
-                    if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->write(outputBuffer, blockIndex, es->page_size, outputFile)) {
+                    if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->write(outputBuffer, blockIndex, es->page_size, outputFile)) {
                         return 9;  // Return error code if writing to the output file fails
                     }
 
@@ -4987,13 +5991,13 @@ int adaptive_sort(
 
             // Write last block if there are remaining records
             if (count > 0) {
-                *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-                *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+                *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+                *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
 #ifdef DEBUG
                 debug_log("Writing last page adaptive: blockIndex=%d, count=%d, filePosition=%ld\n",
                           blockIndex, count, lastWritePos / PAGE_SIZE);
 #endif
-                if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->write(outputBuffer, blockIndex, es->page_size, outputFile)) {
+                if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->write(outputBuffer, blockIndex, es->page_size, outputFile)) {
                     return 9;  // Return error code if writing to the output file fails
                 }
 
@@ -5004,7 +6008,7 @@ int adaptive_sort(
 #ifdef DEBUG_OUTPUT
                 debug_log("Wrote output block. Block index: %d\n", blockIndex);
                 for (int k = 0; k < values_per_page; k++) {
-                    debug_log("%3d: 2 Output Record: %d\n", k, *(uint32_t *)(outputBuffer + es->headerSize + k * es->record_size + es->key_offset));
+                    debug_log("%3d: 2 Output Record: %d\n", k, *(uint32_t*)(outputBuffer + es->headerSize + k * es->record_size + es->key_offset));
                 }
 
 #endif
@@ -5030,7 +6034,7 @@ int adaptive_sort(
         int32_t heapStartOffset = bufferSizeInBlocks * es->page_size - es->record_size;
         int32_t listSize = 0;
 
-        void *lastOutputKey = malloc(es->record_size);
+        void* lastOutputKey = malloc(es->record_size);
         int8_t haveOutputKey = 0;
         int32_t sublistSize = 0; /* size in blocks */
         int32_t outputCount = 0; /* number of values in output block */
@@ -5052,7 +6056,7 @@ int adaptive_sort(
         debug_log("  Buffer layout: [I/O Page 0][Data Pages 1-%d][Heap grows down from top]\n", bufferSizeInBlocks - 1);
 #endif
 
-        ((file_iterator_state_t *)iteratorState)->fileInterface->seek(0, outputFile);
+        ((file_iterator_state_t*)iteratorState)->fileInterface->seek(0, outputFile);
         lastWritePos = 0;
         addr = buffer + es->page_size;  // Start after I/O block
         for (i = 0; i < maxRecordsInBuffer; i++) {
@@ -5121,8 +6125,8 @@ int adaptive_sort(
         debug_log("DEBUG: About to enter main loop\n");
         debug_log("  heapSize=%d, listSize=%d, recordsLeft=%d\n", heapSize, listSize, recordsLeft);
         debug_log("  Iterator position: recordsRead=%d, totalRecords=%d\n",
-                  ((file_iterator_state_t *)iteratorState)->recordsRead,
-                  ((file_iterator_state_t *)iteratorState)->totalRecords);
+                  ((file_iterator_state_t*)iteratorState)->recordsRead,
+                  ((file_iterator_state_t*)iteratorState)->totalRecords);
 #endif
 
         // Read each block and sort
@@ -5158,8 +6162,8 @@ int adaptive_sort(
             debug_log("DEBUG: Main loop iteration - read %d records\n", recordsRead);
             if (recordsRead > 0) {
                 debug_log("  First record value: %d, Last record value: %d\n",
-                          *(int32_t *)(buffer + es->headerSize + es->key_offset),
-                          *(int32_t *)(buffer + es->headerSize + (recordsRead - 1) * es->record_size + es->key_offset));
+                          *(int32_t*)(buffer + es->headerSize + es->key_offset),
+                          *(int32_t*)(buffer + es->headerSize + (recordsRead - 1) * es->record_size + es->key_offset));
             }
             debug_log("  heapSize before processing: %d, listSize: %d\n", heapSize, listSize);
 #endif
@@ -5342,15 +6346,15 @@ int adaptive_sort(
                       sublistSize, outputCount, numSublist);
             debug_log("  First 3 output values:");
             for (int dbg = 0; dbg < 3 && dbg < outputCount; dbg++) {
-                debug_log(" %d", *(int32_t *)(buffer + es->headerSize + dbg * es->record_size + es->key_offset));
+                debug_log(" %d", *(int32_t*)(buffer + es->headerSize + dbg * es->record_size + es->key_offset));
             }
             debug_log("\n");
 #endif
             if (outputCount == 0) {
                 continue;  // Skip to next iteration
             }
-            *((int32_t *)buffer) = sublistSize;
-            *((int16_t *)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)outputCount;
+            *((int32_t*)buffer) = sublistSize;
+            *((int16_t*)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)outputCount;
             memcpy(tupleBuffer, buffer + (outputCount - 1) * es->record_size + es->headerSize, es->key_size);
             memcpy(lastOutputKey, tupleBuffer, es->record_size);
             metric->num_memcpys += 2;
@@ -5361,9 +6365,9 @@ int adaptive_sort(
             debug_log("Writing page adaptive writeRel: blockIndex=%d, count=%d, filePosition=%ld\n",
                       sublistSize, outputCount, lastWritePos / PAGE_SIZE);
 #endif
-            ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(buffer, PAGE_SIZE, 1, outputFile);
+            ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(buffer, PAGE_SIZE, 1, outputFile);
 
-            if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+            if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                 // File write error
                 free(lastOutputKey);
                 return 9;
@@ -5374,7 +6378,7 @@ int adaptive_sort(
             debug_log(" Idx: %d\n", sublistSize);
             // debug_log("Offset: %lu\n",  ftell(outputFile) - es->page_size);
             for (int k = 0; k < tuplesPerPage; k++) {
-                debug_log("%3d: 3 Output Record: %d\n", k, *(uint32_t *)(buffer + es->headerSize + k * es->record_size + es->key_offset));
+                debug_log("%3d: 3 Output Record: %d\n", k, *(uint32_t*)(buffer + es->headerSize + k * es->record_size + es->key_offset));
             }
 
 #endif
@@ -5413,15 +6417,15 @@ int adaptive_sort(
 
     // Read and display what's in each block
     for (int debugBlock = 0; debugBlock < lastWritePos / es->page_size; debugBlock++) {
-        ((file_iterator_state_t *)iteratorState)->fileInterface->seek(debugBlock * es->page_size, outputFile);
-        ((file_iterator_state_t *)iteratorState)->fileInterface->readRel(buffer, es->page_size, 1, outputFile);
+        ((file_iterator_state_t*)iteratorState)->fileInterface->seek(debugBlock * es->page_size, outputFile);
+        ((file_iterator_state_t*)iteratorState)->fileInterface->readRel(buffer, es->page_size, 1, outputFile);
 
-        uint32_t blockIdx = *((uint32_t *)buffer);
-        uint16_t count = *((uint16_t *)(buffer + BLOCK_COUNT_OFFSET));
+        uint32_t blockIdx = *((uint32_t*)buffer);
+        uint16_t count = *((uint16_t*)(buffer + BLOCK_COUNT_OFFSET));
 
         debug_log("Block %d: blockIdx=%u, count=%u,", debugBlock, blockIdx, count);
         for (int v = 0; v < count && v < 63; v++) {
-            debug_log(" %d", *(int32_t *)(buffer + es->headerSize + v * es->record_size + es->key_offset));
+            debug_log(" %d", *(int32_t*)(buffer + es->headerSize + v * es->record_size + es->key_offset));
         }
         if (count > 10) debug_log(" ...");
         debug_log("\n");
@@ -5431,7 +6435,7 @@ int adaptive_sort(
 
     // No merge phase necessary
     if (numSublist == 1) {
-        ((file_iterator_state_t *)iteratorState)->fileInterface->flush(outputFile);
+        ((file_iterator_state_t*)iteratorState)->fileInterface->flush(outputFile);
         *resultFilePtr = 0;
         return 0;
     }
@@ -5441,7 +6445,7 @@ int adaptive_sort(
         return 0;
 
     // lastWritePos = ftell(outputFile);
-    lastWritePos = ((file_iterator_state_t *)iteratorState)->fileInterface->tell(outputFile);
+    lastWritePos = ((file_iterator_state_t*)iteratorState)->fileInterface->tell(outputFile);
 
     // if (avgDistinct/10 < nobSortCost)
     int bufferSizeBytes = (bufferSizeInBlocks - 1) * es->page_size;                        /* One of the buffers is used for a read buffer */
@@ -5476,7 +6480,7 @@ int adaptive_sort(
 #ifdef ADAPTIVE_SORT_PRINT
             debug_log("Performing MinSort with sorted sublists\n");
 #endif
-            ((file_iterator_state_t *)iteratorState)->file = outputFile;
+            ((file_iterator_state_t*)iteratorState)->file = outputFile;
             *resultFilePtr = lastWritePos;
             flash_minsort_sublist(iteratorState, tupleBuffer, outputFile, buffer, bufferSizeBytes, es, resultFilePtr, metric, compareFn, numSublist);
             //*resultFilePtr = lastWritePos;
@@ -5485,7 +6489,7 @@ int adaptive_sort(
 #ifdef ADAPTIVE_SORT_PRINT
             debug_log("Performing MinSort\n");
 #endif
-            ((file_iterator_state_t *)iteratorState)->file = outputFile;
+            ((file_iterator_state_t*)iteratorState)->file = outputFile;
             *resultFilePtr = lastWritePos;
             flash_minsort(iteratorState, tupleBuffer, outputFile, buffer, bufferSizeBytes, es, resultFilePtr, metric, compareFn);
         }
@@ -5500,12 +6504,12 @@ int adaptive_sort(
         long lastMergeStart = 0; /* start of read */
         long lastMergeEnd = lastWritePos;
 
-        long *sublsFilePtr = (long *)malloc(sizeof(long) * bufferSizeInBlocks);         /* location of current record in file */
-        int32_t *sublsBlkPos = (int32_t *)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current block of sublist being read */
-        int32_t *blocksInSublist = (int32_t *)malloc(sizeof(int32_t) * bufferSizeInBlocks);
+        long* sublsFilePtr = (long*)malloc(sizeof(long) * bufferSizeInBlocks);         /* location of current record in file */
+        int32_t* sublsBlkPos = (int32_t*)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current block of sublist being read */
+        int32_t* blocksInSublist = (int32_t*)malloc(sizeof(int32_t) * bufferSizeInBlocks);
 
-        int32_t *record1 = (int32_t *)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current record of each buffered block. (byte offset from start of buffer) */
-        int32_t *record2 = (int32_t *)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current output block record stored in each buffered block (byte offset from start of buffer) */
+        int32_t* record1 = (int32_t*)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current record of each buffered block. (byte offset from start of buffer) */
+        int32_t* record2 = (int32_t*)malloc(sizeof(int32_t) * bufferSizeInBlocks); /* current output block record stored in each buffered block (byte offset from start of buffer) */
         /* Output block uses record2 to store position of last to-output record inserted */
         int16_t run = 0;
         int8_t passNumber = 1;
@@ -5598,9 +6602,9 @@ int adaptive_sort(
                     //     return 10;
                     // }
 
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->seek(ptrLastBlock - es->page_size, outputFile);
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->readRel(&buffer[i * es->page_size], (size_t)es->page_size, 1, outputFile);
-                    if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->seek(ptrLastBlock - es->page_size, outputFile);
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->readRel(&buffer[i * es->page_size], (size_t)es->page_size, 1, outputFile);
+                    if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                         /* File read error */
                         free(record1);
                         free(record2);
@@ -5610,8 +6614,8 @@ int adaptive_sort(
                     }
 
                     metric->num_reads += 1;
-                    ptrLastBlock = ptrLastBlock - (*(int32_t *)&buffer[i * es->page_size]) * es->page_size - es->page_size;
-                    blocksInSublist[i] = *(int32_t *)&buffer[i * es->page_size] + 1; /* Retrieve block id (indexed from 0 - hence +1) to compute count of blocks in sublist */
+                    ptrLastBlock = ptrLastBlock - (*(int32_t*)&buffer[i * es->page_size]) * es->page_size - es->page_size;
+                    blocksInSublist[i] = *(int32_t*)&buffer[i * es->page_size] + 1; /* Retrieve block id (indexed from 0 - hence +1) to compute count of blocks in sublist */
 
                     // Validate vlock offset
                     if (ptrLastBlock < lastMergeStart) {
@@ -5630,9 +6634,9 @@ int adaptive_sort(
                             // Check entry at index i is less than 0
                             if (es->compare_fcn(buffer + es->headerSize + es->key_offset, buffer + i * es->page_size + es->headerSize + es->key_offset) > 0) {
 #ifdef DEBUG
-                                void *buffer0Rec = (void *)buffer + es->headerSize;
-                                void *currentRec = (void *)buffer + i * es->page_size + es->headerSize;
-                                debug_log("Swapping in buffer 0. Current key: %d  New key: %d\n", *(uint32_t *)(buffer0Rec + es->key_offset), *(uint32_t *)(currentRec + es->key_offset));
+                                void* buffer0Rec = (void*)buffer + es->headerSize;
+                                void* currentRec = (void*)buffer + i * es->page_size + es->headerSize;
+                                debug_log("Swapping in buffer 0. Current key: %d  New key: %d\n", *(uint32_t*)(buffer0Rec + es->key_offset), *(uint32_t*)(currentRec + es->key_offset));
 
 #endif
                                 // Perform swap
@@ -5658,9 +6662,9 @@ int adaptive_sort(
                     // }
 
                     // Read first block into buffer
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->seek(sublsFilePtr[i], outputFile);
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->readRel(&buffer[i * es->page_size], PAGE_SIZE, 1, outputFile);
-                    if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->seek(sublsFilePtr[i], outputFile);
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->readRel(&buffer[i * es->page_size], PAGE_SIZE, 1, outputFile);
+                    if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                         // File read error
                         free(record1);
                         free(record2);
@@ -5672,10 +6676,10 @@ int adaptive_sort(
                     metric->num_reads += 1;
 
 #ifdef DEBUG_READ
-                    void *firstRec = (void *)buffer + i * es->page_size + es->headerSize;
-                    void *lastRec = (void *)buffer + i * es->page_size + es->headerSize + (*((int16_t *)(buffer + i * es->page_size + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
-                    debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", i, (int32_t) * (buffer + i * es->page_size),
-                              *((int16_t *)(buffer + i * es->page_size + BLOCK_COUNT_OFFSET)), *(uint32_t *)(firstRec + es->key_offset), *(uint32_t *)(lastRec + es->key_offset));
+                    void* firstRec = (void*)buffer + i * es->page_size + es->headerSize;
+                    void* lastRec = (void*)buffer + i * es->page_size + es->headerSize + (*((int16_t*)(buffer + i * es->page_size + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
+                    debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", i, (int32_t)*(buffer + i * es->page_size),
+                              *((int16_t*)(buffer + i * es->page_size + BLOCK_COUNT_OFFSET)), *(uint32_t*)(firstRec + es->key_offset), *(uint32_t*)(lastRec + es->key_offset));
 
 #endif
                     // Initialize record1 to start of each block and record2 to empty
@@ -5746,17 +6750,17 @@ int adaptive_sort(
                         record2[OUTPUT_BLOCK_ID] += es->record_size;
 
 #ifdef DEBUG
-                    void *buf = (void *)buffer + resultRecOffset;
-                    debug_log("Smallest Record: %d  From list: %d\n", *(uint32_t *)(buf + es->key_offset), resultBlock);
+                    void* buf = (void*)buffer + resultRecOffset;
+                    debug_log("Smallest Record: %d  From list: %d\n", *(uint32_t*)(buf + es->key_offset), resultBlock);
                     debug_log("List status: 0: (%d, %d) 1: (%d, %d) 2: (%d, %d) ResultList: %d\n", record1[0], record2[0],
                               record1[1], record2[1], record1[2], record2[2], resultBlock);
 
-                    if (*(uint32_t *)(buf + es->key_offset) == 27391) {
+                    if (*(uint32_t*)(buf + es->key_offset) == 27391) {
                         /* Output all block contents */
                         for (int l = 0; l < 2; l++) {
                             debug_log("Current  block: %d  # records: %d\n", l, tuplesPerPage);
                             for (int k = 0; k < tuplesPerPage; k++) {
-                                void *buf = (void *)(buffer + es->headerSize + k * es->record_size + l * es->page_size);
+                                void* buf = (void*)(buffer + es->headerSize + k * es->record_size + l * es->page_size);
                                 debug_log("%d: Record: %d  Address: %p\n", k, buf + es->key_size, buf);
                             }
                         }
@@ -5782,8 +6786,8 @@ int adaptive_sort(
                             memcpy(tupleBuffer, buffer + record1[OUTPUT_BLOCK_ID], (size_t)es->record_size);
                             numShiftOutOutput++;
 #ifdef DEBUG
-                            void *buf = (void *)(buffer + record1[OUTPUT_BLOCK_ID]);
-                            debug_log("Output record moved to list %d Key: %d\n", resultBlock, *(uint32_t *)(buf + es->key_size));
+                            void* buf = (void*)(buffer + record1[OUTPUT_BLOCK_ID]);
+                            debug_log("Output record moved to list %d Key: %d\n", resultBlock, *(uint32_t*)(buf + es->key_size));
 
 #endif
                             /* Move result record into output block (record1[output_block]==record2[output_block]) */
@@ -5810,7 +6814,7 @@ int adaptive_sort(
 
                             /* Displaced the output block's current record. Increment to next output block record. */
                             record1[OUTPUT_BLOCK_ID] += es->record_size;
-                            if (record1[OUTPUT_BLOCK_ID] >= OUTPUT_BLOCK_ID * es->page_size + (*((int16_t *)(buffer + OUTPUT_BLOCK_ID * es->page_size + BLOCK_COUNT_OFFSET))) * es->record_size + es->headerSize)
+                            if (record1[OUTPUT_BLOCK_ID] >= OUTPUT_BLOCK_ID * es->page_size + (*((int16_t*)(buffer + OUTPUT_BLOCK_ID * es->page_size + BLOCK_COUNT_OFFSET))) * es->record_size + es->headerSize)
                                 // if (record1[OUTPUT_BLOCK_ID] >= OUTPUT_BLOCK_ID * es->page_size + tuplesPerPage*es->record_size + es->headerSize)
                                 record1[OUTPUT_BLOCK_ID] = -1;
                         } else { /* Output block already has an empty slot for the result value. Only need to move result value into result list of output block. */
@@ -5847,7 +6851,7 @@ int adaptive_sort(
                     } /* end of adding smallest tuple to appropriate block */
 
                     /* Determine if block with smallest value has any more records in it */
-                    if (record1[resultBlock] >= resultBlock * es->page_size + (*((int16_t *)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET))) * es->record_size + es->headerSize)
+                    if (record1[resultBlock] >= resultBlock * es->page_size + (*((int16_t*)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET))) * es->record_size + es->headerSize)
                         record1[resultBlock] = -1;
 
                     /* Output block is full, write it out */
@@ -5860,16 +6864,16 @@ int adaptive_sort(
                         // }
 
                         // Setup block header
-                        *((int32_t *)buffer) = currentBlockId++;
-                        *((int16_t *)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)tuplesPerPage;
+                        *((int32_t*)buffer) = currentBlockId++;
+                        *((int16_t*)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)tuplesPerPage;
 
-                        ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+                        ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
 #ifdef DEBUG
                         debug_log("Writing page adaptive writeRel 2: blockIndex=%d, count=%d, filePosition=%ld\n",
                                   currentBlockId, tuplesPerPage, lastWritePos / PAGE_SIZE);
 #endif
-                        ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
-                        if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                        ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
+                        if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                             // File read error
                             free(record1);
                             free(record2);
@@ -5878,14 +6882,14 @@ int adaptive_sort(
                             return 10;
                         }
 
-                        lastWritePos = ((file_iterator_state_t *)iteratorState)->fileInterface->tell(outputFile);
+                        lastWritePos = ((file_iterator_state_t*)iteratorState)->fileInterface->tell(outputFile);
                         record2[OUTPUT_BLOCK_ID] = -1;
                         metric->num_writes++;
 #ifdef DEBUG_OUTPUT
-                        debug_log("Wrote output block: %d  # records: %d\n", *((int32_t *)buffer), tuplesPerPage);
+                        debug_log("Wrote output block: %d  # records: %d\n", *((int32_t*)buffer), tuplesPerPage);
                         for (int k = 0; k < tuplesPerPage; k++) {
-                            void *buf = (void *)(buffer + es->headerSize + k * es->record_size);
-                            debug_log("%3d: 4 Output Record: %d  Address: %p\n", k, *(uint32_t *)(buf + es->key_offset), buf);
+                            void* buf = (void*)(buffer + es->headerSize + k * es->record_size);
+                            debug_log("%3d: 4 Output Record: %d  Address: %p\n", k, *(uint32_t*)(buf + es->key_offset), buf);
                         }
 
 #endif
@@ -5940,7 +6944,7 @@ int adaptive_sort(
                                         for (int l = 0; l < 3; l++) {
                                             debug_log("Current  block: %d  # records: %d\n", l, tuplesPerPage);
                                             for (int k = 0; k < tuplesPerPage; k++) {
-                                                void *buf = (void *)(buffer + es->headerSize + k * es->record_size + l * es->page_size);
+                                                void* buf = (void*)(buffer + es->headerSize + k * es->record_size + l * es->page_size);
                                                 debug_log("%d: Record: %d  Address: %p\n", k, buf + es->key_offset, buf);
                                             }
                                         }
@@ -5961,8 +6965,8 @@ int adaptive_sort(
                                         offset = record1[destBlk]; /* Remember first insert location */
                                         for (i = 0; i < numTransferThisPass; i++) {
 #ifdef DEBUG
-                                            void *buf = (void *)(buffer + originPtr);
-                                            debug_log("Empty output block case. Moved output record back from list %d Key: %d\n", resultBlock, *(uint32_t *)(buf + es->key_offset));
+                                            void* buf = (void*)(buffer + originPtr);
+                                            debug_log("Empty output block case. Moved output record back from list %d Key: %d\n", resultBlock, *(uint32_t*)(buf + es->key_offset));
 
 #endif
                                             numShiftIntoOutput++;
@@ -5974,7 +6978,7 @@ int adaptive_sort(
                                             heapSizeRecords = (record2[resultBlock] + es->record_size - resultBlock * es->page_size) / es->record_size;
                                             heapSizeRecords--; /* Subtract 1 as going to use last record in heap as insert record */
 
-                                            heapify(buffer + resultBlock * es->page_size + es->headerSize, (void *)(buffer + record2[resultBlock]), heapSizeRecords, es, metric);
+                                            heapify(buffer + resultBlock * es->page_size + es->headerSize, (void*)(buffer + record2[resultBlock]), heapSizeRecords, es, metric);
                                             record1[destBlk] += es->record_size;
                                             record2[resultBlock] -= es->record_size;
                                         }
@@ -5983,7 +6987,7 @@ int adaptive_sort(
                                         for (i = 0; i < numTransferThisPass; i++) {
                                             record1[destBlk] = record1[destBlk] - es->record_size;
 #ifdef DEBUG
-                                            void *buf = (void *)(buffer + originPtr);
+                                            void* buf = (void*)(buffer + originPtr);
                                             debug_log("Moved output record back from list %d Key: %d\n", resultBlock, buf + es->key_offset);
 
 #endif
@@ -5994,7 +6998,7 @@ int adaptive_sort(
                                             while (insert_ptr < destBlk * es->page_size + (tuplesPerPage - 1) * es->record_size) {
                                                 metric->num_compar++;
 #ifdef DEBUG
-                                                void *buf = (void *)(buffer + insert_ptr + es->record_size);
+                                                void* buf = (void*)(buffer + insert_ptr + es->record_size);
                                                 debug_log("Compare with list %d Key: %d\n", resultBlock, buf + es->key_offset);
 
 #endif
@@ -6022,7 +7026,7 @@ int adaptive_sort(
                                             record2[destBlk] += es->record_size; /* other record2 values */
 
 #ifdef DEBUG
-                                        void *buf = (void *)(buffer + originPtr);
+                                        void* buf = (void*)(buffer + originPtr);
                                         debug_log("Moved output record to list %d Key: %d\n", destBlk, buf + es->key_offset);
 
 #endif
@@ -6046,9 +7050,9 @@ int adaptive_sort(
                             // }
 
                             // Read in next block
-                            ((file_iterator_state_t *)iteratorState)->fileInterface->seek(sublsFilePtr[resultBlock], outputFile);
-                            ((file_iterator_state_t *)iteratorState)->fileInterface->readRel(buffer + resultBlock * es->page_size, PAGE_SIZE, 1, outputFile);
-                            if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                            ((file_iterator_state_t*)iteratorState)->fileInterface->seek(sublsFilePtr[resultBlock], outputFile);
+                            ((file_iterator_state_t*)iteratorState)->fileInterface->readRel(buffer + resultBlock * es->page_size, PAGE_SIZE, 1, outputFile);
+                            if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                                 // File read error
                                 free(record1);
                                 free(record2);
@@ -6062,10 +7066,10 @@ int adaptive_sort(
                             record1[resultBlock] = resultBlock * es->page_size + es->headerSize;
 #ifdef DEBUG_READ
                             debug_log("Read block sublist: %d\n", resultBlock);
-                            void *firstRec = (void *)buffer + resultBlock * es->page_size + es->headerSize;
-                            void *lastRec = (void *)buffer + resultBlock * es->page_size + es->headerSize + (*((int16_t *)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
-                            debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", resultBlock, (int32_t) * (buffer + resultBlock * es->page_size),
-                                      *((int16_t *)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET)), firstRec + es->key_offset, lastRec + es->key_offset);
+                            void* firstRec = (void*)buffer + resultBlock * es->page_size + es->headerSize;
+                            void* lastRec = (void*)buffer + resultBlock * es->page_size + es->headerSize + (*((int16_t*)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
+                            debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", resultBlock, (int32_t)*(buffer + resultBlock * es->page_size),
+                                      *((int16_t*)(buffer + resultBlock * es->page_size + BLOCK_COUNT_OFFSET)), firstRec + es->key_offset, lastRec + es->key_offset);
 
 #endif
                         }
@@ -6130,10 +7134,10 @@ int adaptive_sort(
                                     else
                                         record2[destBlk] += es->record_size;
 
-                                        /* move the record */
+                                    /* move the record */
 #ifdef DEBUG
-                                    void *buf = (void *)(buffer + outputCursor);
-                                    debug_log("Output list empty so moved record in output to list %d Key: %d\n", destBlk, *(uint32_t *)(buf + es->key_offset));
+                                    void* buf = (void*)(buffer + outputCursor);
+                                    debug_log("Output list empty so moved record in output to list %d Key: %d\n", destBlk, *(uint32_t*)(buf + es->key_offset));
 
 #endif
                                     numShiftOutOutput++;
@@ -6152,9 +7156,9 @@ int adaptive_sort(
                             //     return 10;
                             // }
 
-                            ((file_iterator_state_t *)iteratorState)->fileInterface->seek(sublsFilePtr[OUTPUT_BLOCK_ID], outputFile);
-                            ((file_iterator_state_t *)iteratorState)->fileInterface->readRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
-                            if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                            ((file_iterator_state_t*)iteratorState)->fileInterface->seek(sublsFilePtr[OUTPUT_BLOCK_ID], outputFile);
+                            ((file_iterator_state_t*)iteratorState)->fileInterface->readRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
+                            if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                                 // File read error
                                 free(record1);
                                 free(record2);
@@ -6163,13 +7167,13 @@ int adaptive_sort(
                                 return 10;
                             }
 
-                            int16_t numRecords = *((int16_t *)(buffer + BLOCK_COUNT_OFFSET));
+                            int16_t numRecords = *((int16_t*)(buffer + BLOCK_COUNT_OFFSET));
 #ifdef DEBUG_READ
                             debug_log("Read block sublist: 0\n");
-                            void *firstRec = (void *)buffer + es->headerSize;
-                            void *lastRec = (void *)buffer + es->headerSize + (*((int16_t *)(buffer + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
-                            debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", 0, (int32_t) * (buffer + 0 * es->page_size),
-                                      *((int16_t *)(buffer + BLOCK_COUNT_OFFSET)), firstRec + es->key_offset, lastRec + es->key_offset);
+                            void* firstRec = (void*)buffer + es->headerSize;
+                            void* lastRec = (void*)buffer + es->headerSize + (*((int16_t*)(buffer + BLOCK_COUNT_OFFSET)) - 1) * es->record_size;
+                            debug_log("Read Sublist: %d Block: %d NumRec: %d First key: %d Last key: %d\n", 0, (int32_t)*(buffer + 0 * es->page_size),
+                                      *((int16_t*)(buffer + BLOCK_COUNT_OFFSET)), firstRec + es->key_offset, lastRec + es->key_offset);
 
 #endif
 
@@ -6235,17 +7239,17 @@ int adaptive_sort(
                     // }
 
                     // setup header
-                    *((int32_t *)buffer) = currentBlockId;
-                    *((int16_t *)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)(record2[0] - es->headerSize) / es->record_size + 1;
+                    *((int32_t*)buffer) = currentBlockId;
+                    *((int16_t*)(buffer + BLOCK_COUNT_OFFSET)) = (int16_t)(record2[0] - es->headerSize) / es->record_size + 1;
                     currentBlockId++;
 
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
 #ifdef DEBUG
                     debug_log("Writing page adaptive write rel 3: blockIndex=%d, count=%d, filePosition=%ld\n",
                               currentBlockId, (int16_t)(record2[0] - es->headerSize) / es->record_size + 1, lastWritePos / PAGE_SIZE);
 #endif
-                    ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
-                    if (((file_iterator_state_t *)iteratorState)->fileInterface->error(outputFile)) {
+                    ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(buffer + OUTPUT_BLOCK_ID * es->page_size, PAGE_SIZE, 1, outputFile);
+                    if (((file_iterator_state_t*)iteratorState)->fileInterface->error(outputFile)) {
                         // File write error
                         free(record1);
                         free(record2);
@@ -6254,15 +7258,15 @@ int adaptive_sort(
                         return 10;
                     }
 
-                    lastWritePos = ((file_iterator_state_t *)iteratorState)->fileInterface->tell(outputFile);
+                    lastWritePos = ((file_iterator_state_t*)iteratorState)->fileInterface->tell(outputFile);
                     record2[OUTPUT_BLOCK_ID] = -1;
                     metric->num_writes += 1;
 
 #ifdef DEBUG_OUTPUT
                     debug_log("Wrote output block here.\n");
                     for (int k = 0; k < tuplesPerPage; k++) {
-                        void *buf = (void *)(buffer + es->headerSize + k * es->record_size);
-                        debug_log("%3d: 5 Output Record: %d  Address: %p\n", k, *(uint32_t *)(buf + es->key_offset), buf);  // TODO: Update to no use test_record_t
+                        void* buf = (void*)(buffer + es->headerSize + k * es->record_size);
+                        debug_log("%3d: 5 Output Record: %d  Address: %p\n", k, *(uint32_t*)(buf + es->key_offset), buf);  // TODO: Update to no use test_record_t
                     }
 
 #endif
@@ -6354,9 +7358,9 @@ This is no output sort with block headers and iterator input. Heap used when mov
  * @param es Sorting configuration, including page and record sizes.
  * @param metric Metrics tracking structure for performance analysis.
  */
-int8_t readPageMinSort(MinSortState *ms, int pageNum, external_sort_t *es, metrics_t *metric) {
-    file_iterator_state_t *is = (file_iterator_state_t *)ms->iteratorState;
-    void *fp = is->file;
+int8_t readPageMinSort(MinSortState* ms, int pageNum, external_sort_t* es, metrics_t* metric) {
+    file_iterator_state_t* is = (file_iterator_state_t*)ms->iteratorState;
+    void* fp = is->file;
 #ifdef DEBUG
     debug_log("DEBUG: READ_PAGE %d (Offset %d)\n", pageNum, pageNum * es->page_size);
 #endif
@@ -6375,7 +7379,7 @@ int8_t readPageMinSort(MinSortState *ms, int pageNum, external_sort_t *es, metri
 #ifdef DEBUG_READ
     debug_log("Reading block: %d\n", pageNum);
     for (int k = 0; k < 31; k++) {
-        test_record_t *buf = (void *)(ms->buffer + es->headerSize + k * es->record_size);
+        test_record_t* buf = (void*)(ms->buffer + es->headerSize + k * es->record_size);
         debug_log("%d: Record: %d\n", k, buf->key);
     }
 #endif
@@ -6389,7 +7393,7 @@ int8_t readPageMinSort(MinSortState *ms, int pageNum, external_sort_t *es, metri
  * @param es Sorting configuration, including offsets and sizes for keys.
  * @return Pointer to the key of the specified record.
  */
-void *getValuePtr(MinSortState *ms, int recordNum, external_sort_t *es) {
+void* getValuePtr(MinSortState* ms, int recordNum, external_sort_t* es) {
     return ms->buffer + es->headerSize + recordNum * es->record_size + es->key_offset;
 }
 
@@ -6400,7 +7404,7 @@ void *getValuePtr(MinSortState *ms, int recordNum, external_sort_t *es) {
  * @param es Sorting configuration, including key size.
  * @return Pointer to the minimum key value for the region.
  */
-void *getMinRegionPtr(MinSortState *ms, int regionIdx, external_sort_t *es) {
+void* getMinRegionPtr(MinSortState* ms, int regionIdx, external_sort_t* es) {
     return ms->min + regionIdx * es->key_size;
 }
 
@@ -6411,9 +7415,9 @@ void *getMinRegionPtr(MinSortState *ms, int regionIdx, external_sort_t *es) {
  * @param metric Metrics tracking structure for performance analysis.
  * @param compareFn Comparison function pointer.
  */
-void init_MinSort(MinSortState *ms, external_sort_t *es, metrics_t *metric, int8_t (*compareFn)(void *a, void *b)) {
+void init_MinSort(MinSortState* ms, external_sort_t* es, metrics_t* metric, int8_t (*compareFn)(void* a, void* b)) {
     uint32_t i = 0, j = 0, regionIdx;
-    void *val;
+    void* val;
 
     /* Initialize statistics and tracking metrics */
     metric->num_reads = 0;
@@ -6439,8 +7443,8 @@ void init_MinSort(MinSortState *ms, external_sort_t *es, metrics_t *metric, int8
 
     /* Memory allocation for min values per region */
     // Allocate minimum index after block 2 (block 0 is input buffer, block 1 is output buffer)
-    ms->min = (int8_t *)(ms->buffer + es->page_size * 2);
-    ms->min_initialized = (int8_t *)(ms->min + es->key_size * ms->numRegions);
+    ms->min = (int8_t*)(ms->buffer + es->page_size * 2);
+    ms->min_initialized = (int8_t*)(ms->min + es->key_size * ms->numRegions);
 
 #ifdef DEBUG
     // printf("Memory overhead: %d  Max regions: %d\r\n", 2 * SORT_KEY_SIZE + INT_SIZE, j);
@@ -6476,7 +7480,7 @@ void init_MinSort(MinSortState *ms, external_sort_t *es, metrics_t *metric, int8
 
 #ifdef DEBUG
     for (i = 0; i < ms->numRegions; i++)
-        debug_log("Region: %d  Min: %d\r\n", i, *(int *)getMinRegionPtr(ms, i, es));
+        debug_log("Region: %d  Min: %d\r\n", i, *(int*)getMinRegionPtr(ms, i, es));
 #endif
 
     /* Allocate memory for current and next keys */
@@ -6501,10 +7505,10 @@ void init_MinSort(MinSortState *ms, external_sort_t *es, metrics_t *metric, int8
  * @param compareFn A comparison function used to compare two data values.
  * @return A pointer to the next tuple in the sorted sequence, or NULL if no more tuples are available.
  */
-char *next_MinSort(MinSortState *ms, external_sort_t *es, void *tupleBuffer, metrics_t *metric, int8_t (*compareFn)(void *a, void *b)) {
+char* next_MinSort(MinSortState* ms, external_sort_t* es, void* tupleBuffer, metrics_t* metric, int8_t (*compareFn)(void* a, void* b)) {
     uint32_t i, curBlk, startBlk;
     uint64_t startIndex, k;
-    void *dataVal;
+    void* dataVal;
 
     // Find the block with the minimum tuple value - otherwise continue on with last block
     if (ms->nextIdx == 0) {
@@ -6562,8 +7566,8 @@ char *next_MinSort(MinSortState *ms, external_sort_t *es, void *tupleBuffer, met
                 memcpy(tupleBuffer, &(ms->buffer[ms->record_size * i + es->headerSize]), ms->record_size);
                 metric->num_memcpys++;
 #ifdef DEBUG
-                test_record_t *buf = (test_record_t *)(ms->buffer + es->headerSize + i * es->record_size);
-                buf = (test_record_t *)tupleBuffer;
+                test_record_t* buf = (test_record_t*)(ms->buffer + es->headerSize + i * es->record_size);
+                buf = (test_record_t*)tupleBuffer;
                 debug_log("Returning tuple: %d\n", buf->key);
 #endif
                 i++;  // Move to the next record
@@ -6653,7 +7657,7 @@ done2:
     return tupleBuffer;  // Update the region's minimum
 }
 
-void close_MinSort(MinSortState *ms, external_sort_t *es) {
+void close_MinSort(MinSortState* ms, external_sort_t* es) {
     /*
     printf("Tuples out:  %lu\r\n", ms->op.tuples_out);
     printf("Blocks read: %lu\r\n", ms->op.blocks_read);
@@ -6693,15 +7697,15 @@ void close_MinSort(MinSortState *ms, external_sort_t *es) {
                 Record comparison function for record ordering
 */
 int flash_minsort(
-    void *iteratorState,
-    void *tupleBuffer,
-    void *outputFile,
-    char *buffer,
+    void* iteratorState,
+    void* tupleBuffer,
+    void* outputFile,
+    char* buffer,
     int bufferSizeInBytes,
-    external_sort_t *es,
-    long *resultFilePtr,
-    metrics_t *metric,
-    int8_t (*compareFn)(void *a, void *b)) {
+    external_sort_t* es,
+    long* resultFilePtr,
+    metrics_t* metric,
+    int8_t (*compareFn)(void* a, void* b)) {
 #ifdef DEBUG
     debug_log("*Flash Minsort*\n");
 #endif
@@ -6713,40 +7717,40 @@ int flash_minsort(
     ms.buffer = buffer;
     ms.iteratorState = iteratorState;
     ms.memoryAvailable = bufferSizeInBytes;
-    ms.num_records = ((file_iterator_state_t *)iteratorState)->totalRecords;
+    ms.num_records = ((file_iterator_state_t*)iteratorState)->totalRecords;
 
     init_MinSort(&ms, es, metric, compareFn);
     int16_t count = 0;
     int32_t blockIndex = 0;
     int16_t values_per_page = (es->page_size - es->headerSize) / es->record_size;
-    uint8_t *outputBuffer = buffer + es->page_size;
+    uint8_t* outputBuffer = buffer + es->page_size;
     unsigned long lastWritePos = *resultFilePtr;
     // test_record_t *buf;
 
     // Main sorting loop: fetches and writes sorted records in blocks
-    while (next_MinSort(&ms, es, (char *)(outputBuffer + count * es->record_size + es->headerSize), metric, compareFn) != NULL) {
+    while (next_MinSort(&ms, es, (char*)(outputBuffer + count * es->record_size + es->headerSize), metric, compareFn) != NULL) {
         // Store the current record in the buffer
         count++;
 
         // When a block is full, write it to the output file
-        if (count == values_per_page) {                                // Write block
-            *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-            *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+        if (count == values_per_page) {                               // Write block
+            *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+            *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
 
             // Write the block to the output file using the file interface's write method
-            ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+            ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
 #ifdef DEBUG
             debug_log("Writing page flash minsort: blockIndex=%d, count=%d, filePosition=%ld\n",
                       blockIndex, count, count / PAGE_SIZE);
 #endif
-            if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
+            if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
                 return 9;  // Return error code if writing to the output file fails
             }
 
 #ifdef DEBUG
             debug_log("Wrote output block. Block index: %d\n", blockIndex);
             for (int k = 0; k < values_per_page; k++) {
-                test_record_t *buf = (void *)(outputBuffer + es->headerSize + k * es->record_size);
+                test_record_t* buf = (void*)(outputBuffer + es->headerSize + k * es->record_size);
                 debug_log("%d: Output Record: %d\n", k, buf->key);
             }
 #endif
@@ -6759,14 +7763,14 @@ int flash_minsort(
 
     // Write the last block if there are remaining records
     if (count > 0) {
-        ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
-        *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-        *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+        ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+        *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+        *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
 #ifdef DEBUG
         debug_log("Writing page flash minsort: blockIndex=%d, count=%d, filePosition=%ld\n",
                   blockIndex, count, count / PAGE_SIZE);
 #endif
-        if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
+        if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
             return 9;  // Return error code if writing to the output file fails
         }
         metric->num_writes++;
@@ -6778,7 +7782,7 @@ int flash_minsort(
     debug_log("Number of sorted records: %d", ms.num_records);
 #endif
 
-    ((file_iterator_state_t *)iteratorState)->fileInterface->flush(outputFile);
+    ((file_iterator_state_t*)iteratorState)->fileInterface->flush(outputFile);
 
     close_MinSort(&ms, es);
 #ifndef ARDUINO
@@ -6841,9 +7845,9 @@ int flash_minsort(
 #endif
 #endif
 
-int8_t readPage_sublist(MinSortStateSublist *ms, int pageNum, external_sort_t *es, metrics_t *metric) {
-    file_iterator_state_t *is = (file_iterator_state_t *)ms->iteratorState;
-    void *fp = is->file;
+int8_t readPage_sublist(MinSortStateSublist* ms, int pageNum, external_sort_t* es, metrics_t* metric) {
+    file_iterator_state_t* is = (file_iterator_state_t*)ms->iteratorState;
+    void* fp = is->file;
 
     // Read page into the buffer
     if (0 == is->fileInterface->read(ms->buffer, pageNum, es->page_size, fp)) {
@@ -6860,29 +7864,29 @@ int8_t readPage_sublist(MinSortStateSublist *ms, int pageNum, external_sort_t *e
 #ifdef DEBUG_READ
     debug_log("Reading block: %d Offset: %lu\n", pageNum, es->key_offset);
     for (int k = 0; k < 31; k++) {
-        test_record_t *buf = (void *)(ms->buffer + es->headerSize + k * es->record_size);
+        test_record_t* buf = (void*)(ms->buffer + es->headerSize + k * es->record_size);
         debug_log("%d: Record: %d\n", k, buf->key);
     }
 #endif
     return 1;
 }
 
-int32_t getBlockId(MinSortStateSublist *ms) {
-    return *((int32_t *)(ms->buffer));
+int32_t getBlockId(MinSortStateSublist* ms) {
+    return *((int32_t*)(ms->buffer));
 }
 
-int16_t getNumRecordsBlock(MinSortStateSublist *ms) {
-    return *((int16_t *)(ms->buffer + BLOCK_COUNT_OFFSET));
+int16_t getNumRecordsBlock(MinSortStateSublist* ms) {
+    return *((int16_t*)(ms->buffer + BLOCK_COUNT_OFFSET));
 }
 
 /* Returns a value of a tuple given a record number in a block (that has been previously buffered) */
-void *getTuple_sublist(MinSortStateSublist *ms, int recordNum, external_sort_t *es) {
+void* getTuple_sublist(MinSortStateSublist* ms, int recordNum, external_sort_t* es) {
     // test_record_t *buf = (test_record_t*) (ms->buffer+es->headerSize+recordNum*es->record_size);
     // return buf->key;
-    return (void *)(ms->buffer + es->headerSize + recordNum * es->record_size);
+    return (void*)(ms->buffer + es->headerSize + recordNum * es->record_size);
 }
 
-void init_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, metrics_t *metric) {
+void init_MinSort_sublist(MinSortStateSublist* ms, external_sort_t* es, metrics_t* metric) {
     unsigned int i = 0, j = 0, regionIdx = 0;
 
     /* Operator statistics */
@@ -6927,14 +7931,14 @@ void init_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, metrics_
     long lastBlock = ms->numBlocks - 1;
     while (lastBlock >= 0) {
         readPage_sublist(ms, lastBlock, es, metric);
-        int numBlocksSublist = *(int32_t *)ms->buffer; /* Retrieve block id (indexed from 0) to compute count of blocks in sublist */
+        int numBlocksSublist = *(int32_t*)ms->buffer; /* Retrieve block id (indexed from 0) to compute count of blocks in sublist */
 
 #if DEBUG
         debug_log("Read block: %d", lastBlock);
         debug_log(" Num: %d\n", numBlocksSublist);
 
         for (int k = 0; k < 31; k++) {
-            test_record_t *buf = (void *)(ms->buffer + es->headerSize + k * es->record_size);
+            test_record_t* buf = (void*)(ms->buffer + es->headerSize + k * es->record_size);
             debug_log("%d: Record: %d\n", k, buf->key);
         }
 #endif
@@ -6975,7 +7979,7 @@ void init_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, metrics_
     ms->nextIdx = 0;
 }
 
-char *next_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, void *tupleBuffer, metrics_t *metric) {
+char* next_MinSort_sublist(MinSortStateSublist* ms, external_sort_t* es, void* tupleBuffer, metrics_t* metric) {
     unsigned int i, curBlk;
     unsigned long int startIndex;
 
@@ -7030,8 +8034,8 @@ char *next_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, void *t
     metric->num_memcpys++;
 
 #ifdef DEBUG
-    test_record_t *buf = (test_record_t *)(ms->buffer + es->headerSize + i * es->record_size);
-    buf = (test_record_t *)tupleBuffer;
+    test_record_t* buf = (test_record_t*)(ms->buffer + es->headerSize + i * es->record_size);
+    buf = (test_record_t*)tupleBuffer;
     debug_log("Returning tuple: %d\n", buf->key);
 #endif
 
@@ -7084,7 +8088,7 @@ char *next_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es, void *t
     return tupleBuffer;
 }
 
-void close_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es) {
+void close_MinSort_sublist(MinSortStateSublist* ms, external_sort_t* es) {
     /*
     printf("Tuples out:  %lu\r\n", ms->op.tuples_out);
     printf("Blocks read: %lu\r\n", ms->op.blocks_read);
@@ -7117,15 +8121,15 @@ void close_MinSort_sublist(MinSortStateSublist *ms, external_sort_t *es) {
                 Number of sublists
 */
 int flash_minsort_sublist(
-    void *iteratorState,
-    void *tupleBuffer,
-    void *outputFile,
-    char *buffer,
+    void* iteratorState,
+    void* tupleBuffer,
+    void* outputFile,
+    char* buffer,
     int bufferSizeInBytes,
-    external_sort_t *es,
-    long *resultFilePtr,
-    metrics_t *metric,
-    int8_t (*compareFn)(void *a, void *b),
+    external_sort_t* es,
+    long* resultFilePtr,
+    metrics_t* metric,
+    int8_t (*compareFn)(void* a, void* b),
     long numSubList) {
 #ifdef FLASH_MINSORT_PRINT
     printf("*Flash Minsort (sorted sublist version)*\n");
@@ -7135,7 +8139,7 @@ int flash_minsort_sublist(
     ms.buffer = buffer;
     ms.iteratorState = iteratorState;
     ms.memoryAvailable = bufferSizeInBytes;
-    ms.num_records = ((file_iterator_state_t *)iteratorState)->totalRecords;
+    ms.num_records = ((file_iterator_state_t*)iteratorState)->totalRecords;
     ms.numRegions = numSubList;
     ms.fileOffset = *resultFilePtr;
 
@@ -7143,27 +8147,27 @@ int flash_minsort_sublist(
     int16_t count = 0;
     int32_t blockIndex = 0;
     int16_t values_per_page = (es->page_size - es->headerSize) / es->record_size;
-    char *outputBuffer = buffer + es->page_size;
+    char* outputBuffer = buffer + es->page_size;
     unsigned long lastWritePos = *resultFilePtr;
 
     // Write
-    while (next_MinSort_sublist(&ms, es, (char *)(outputBuffer + count * es->record_size + es->headerSize), metric) != NULL) {
+    while (next_MinSort_sublist(&ms, es, (char*)(outputBuffer + count * es->record_size + es->headerSize), metric) != NULL) {
         // Store record in block (already done during call to next)
         count++;
 
-        if (count == values_per_page) {                                // Write block
-            *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-            *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+        if (count == values_per_page) {                               // Write block
+            *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+            *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
             count = 0;
 
             // Force seek to end of file as outputFile is also inputFile and have been reading it
-            ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+            ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
             // Write the block to the output file using the file interface's write method
 #ifdef DEBUG
             debug_log("Writing page flash minsort sublist: blockIndex=%d, count=%d, filePosition=%ld\n",
                       blockIndex, count, lastWritePos / PAGE_SIZE);
 #endif
-            if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
+            if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
                 return 9;  // Return error code if writing to the output file fails
             }
 
@@ -7177,7 +8181,7 @@ int flash_minsort_sublist(
 #ifdef DEBUG_OUTPUT
             debug_log("Wrote output block. Block index: %d\n", blockIndex);
             for (int k = 0; k < values_per_page; k++) {
-                test_record_t *buf = (void *)(outputBuffer + es->headerSize + k * es->record_size);
+                test_record_t* buf = (void*)(outputBuffer + es->headerSize + k * es->record_size);
                 printf("%d: Output Record: %d\n", k, buf->key);
             }
 #endif
@@ -7188,14 +8192,14 @@ int flash_minsort_sublist(
     // Write the last block if there are remaining
     if (count > 0) {
         // fseek(outputFile, lastWritePos, SEEK_SET);
-        ((file_iterator_state_t *)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
-        *((int32_t *)outputBuffer) = blockIndex;                   /* Block index */
-        *((int16_t *)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
+        ((file_iterator_state_t*)iteratorState)->fileInterface->seek(lastWritePos, outputFile);
+        *((int32_t*)outputBuffer) = blockIndex;                   /* Block index */
+        *((int16_t*)(outputBuffer + BLOCK_COUNT_OFFSET)) = count; /* Block record count */
 #ifdef DEBUG
         debug_log("Writing last page minsort sublist: blockIndex=%d, count=%d, filePosition=%ld\n",
                   blockIndex, count, lastWritePos / PAGE_SIZE);
 #endif
-        if (0 == ((file_iterator_state_t *)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
+        if (0 == ((file_iterator_state_t*)iteratorState)->fileInterface->writeRel(outputBuffer, es->page_size, 1, outputFile)) {
             return 9;  // Return error code if writing to the output file fails
         }
 
@@ -7204,7 +8208,7 @@ int flash_minsort_sublist(
         count = 0;
     }
 
-    ((file_iterator_state_t *)iteratorState)->fileInterface->flush(outputFile);
+    ((file_iterator_state_t*)iteratorState)->fileInterface->flush(outputFile);
 
     close_MinSort_sublist(&ms, es);
 
@@ -7248,35 +8252,35 @@ int flash_minsort_sublist(
 
 int8_t
 merge_sort_int32_comparator(
-    void *a,
-    void *b) {
-    int32_t result = *((int32_t *)a) - *((int32_t *)b);
+    void* a,
+    void* b) {
+    int32_t result = *((int32_t*)a) - *((int32_t*)b);
     if (result < 0) return -1;
     if (result > 0) return 1;
     return 0;
 }
 
 void in_memory_swap(
-    void *tmp_buffer,
+    void* tmp_buffer,
     int value_size,
-    char *a,
-    char *b) {
+    char* a,
+    char* b) {
     memcpy(tmp_buffer, a, value_size);
     memcpy(a, b, value_size);
     memcpy(b, tmp_buffer, value_size);
 }
 
-void *in_memory_quick_sort_partition(
-    void *tmp_buffer,
+void* in_memory_quick_sort_partition(
+    void* tmp_buffer,
     int value_size,
     int key_offset,
-    int8_t (*compare_fcn)(void *a, void *b),
-    char *low,
-    char *high,
-    metrics_t *metric) {
-    char *pivot = low;
-    char *lower_bound = low - value_size;
-    char *upper_bound = high + value_size;
+    int8_t (*compare_fcn)(void* a, void* b),
+    char* low,
+    char* high,
+    metrics_t* metric) {
+    char* pivot = low;
+    char* lower_bound = low - value_size;
+    char* upper_bound = high + value_size;
 
     while (1) {
         do {
@@ -7299,16 +8303,16 @@ void *in_memory_quick_sort_partition(
 }
 
 void in_memory_quick_sort_helper(
-    void *tmp_buffer,
+    void* tmp_buffer,
     uint32_t num_values,
     int value_size,
     int key_offset,
-    int8_t (*compare_fcn)(void *a, void *b),
-    char *low,
-    char *high,
-    metrics_t *metric) {
+    int8_t (*compare_fcn)(void* a, void* b),
+    char* low,
+    char* high,
+    metrics_t* metric) {
     if (low < high) {
-        char *pivot = (char *)in_memory_quick_sort_partition(tmp_buffer, value_size, key_offset, compare_fcn, low, high, metric);
+        char* pivot = (char*)in_memory_quick_sort_partition(tmp_buffer, value_size, key_offset, compare_fcn, low, high, metric);
 
         in_memory_quick_sort_helper(tmp_buffer, num_values, value_size, key_offset, compare_fcn, low, pivot, metric);
         in_memory_quick_sort_helper(tmp_buffer, num_values, value_size, key_offset, compare_fcn, pivot + value_size, high, metric);
@@ -7316,18 +8320,18 @@ void in_memory_quick_sort_helper(
 }
 
 int in_memory_quick_sort(
-    void *data,
+    void* data,
     uint32_t num_values,
     int value_size,
     int key_offset,
-    int8_t (*compare_fcn)(void *a, void *b),
-    metrics_t *metric) {
-    void *tmp_buffer = malloc(value_size);
+    int8_t (*compare_fcn)(void* a, void* b),
+    metrics_t* metric) {
+    void* tmp_buffer = malloc(value_size);
     if (NULL == tmp_buffer) return 8;
 
     /*void* low = data*/
-    char *high = (char *)data + (num_values - 1) * value_size;
-    in_memory_quick_sort_helper(tmp_buffer, num_values, value_size, key_offset, compare_fcn, (char *)data, high, metric);
+    char* high = (char*)data + (num_values - 1) * value_size;
+    in_memory_quick_sort_helper(tmp_buffer, num_values, value_size, key_offset, compare_fcn, (char*)data, high, metric);
 
     free(tmp_buffer);
 
@@ -7373,11 +8377,11 @@ int in_memory_quick_sort(
 /*
  *Starts with empty root and recursively moves tuples into their empty parent. Stops when the input tuple can be inserted into the parent instead while maintaining sorted order.
  */
-void heapify(char *buffer,
-             void *input_tuple,
+void heapify(char* buffer,
+             void* input_tuple,
              int32_t size,
-             external_sort_t *es,
-             metrics_t *metric) {
+             external_sort_t* es,
+             metrics_t* metric) {
     int32_t left, right, smallest;
     int32_t i = 0;
     while (1) {
@@ -7412,11 +8416,11 @@ void heapify(char *buffer,
  * Shifts parent node of current child at idx into the child. Stops shifting parents and inserts the insert_tuple into the idx when
  * the idx points to the position where the input tuple belongs in sorted order.
  */
-void shiftUp(char *buffer,
-             void *input_tuple,
+void shiftUp(char* buffer,
+             void* input_tuple,
              int32_t idx,
-             external_sort_t *es,
-             metrics_t *metric) {
+             external_sort_t* es,
+             metrics_t* metric) {
     int32_t parent;
 
     while (idx > 0) {
@@ -7438,11 +8442,11 @@ void shiftUp(char *buffer,
  *Starts with empty root and recursively moves tuples into their empty parent. Stops when the input tuple can be inserted into the parent instead while maintaining sorted order.
  * Heap function assumes root is at end of array and works backwards
  */
-void heapify_rev(char *buffer,
-                 void *input_tuple,
+void heapify_rev(char* buffer,
+                 void* input_tuple,
                  int32_t size,
-                 external_sort_t *es,
-                 metrics_t *metric) {
+                 external_sort_t* es,
+                 metrics_t* metric) {
     int32_t left, right, smallest;
     int32_t i = 0;
     while (1) {
@@ -7478,11 +8482,11 @@ void heapify_rev(char *buffer,
  * the idx points to the position where the input tuple belongs in sorted order.
  * Heap function assumes root is at end of array and works backwards
  */
-void shiftUp_rev(char *buffer,
-                 void *input_tuple,
+void shiftUp_rev(char* buffer,
+                 void* input_tuple,
                  int32_t idx,
-                 external_sort_t *es,
-                 metrics_t *metric) {
+                 external_sort_t* es,
+                 metrics_t* metric) {
     int32_t parent;
 
     while (idx > 0) {
@@ -7522,7 +8526,7 @@ void shiftUp_rev(char *buffer,
  * @param op The operator to read data from
  * @return file_iterator_state_t* Iterator for reading sorted results from memory
  */
-file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) {
+file_iterator_state_t* startPureMemorySort(sortData* data, embedDBOperator* op) {
 #ifdef DEBUG
     debug_log("DEBUG: Starting pure in-memory sort\n");
 #endif
@@ -7545,7 +8549,7 @@ file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) 
 #ifdef DEBUG
         debug_log("DEBUG: No records to sort\n");
 #endif
-        file_iterator_state_t *iteratorState = malloc(sizeof(file_iterator_state_t));
+        file_iterator_state_t* iteratorState = malloc(sizeof(file_iterator_state_t));
         if (iteratorState == NULL) {
             return NULL;
         }
@@ -7560,7 +8564,7 @@ file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) 
         return iteratorState;
     }
 
-    void *buffer = malloc(record_count * data->recordSize);
+    void* buffer = malloc(record_count * data->recordSize);
     if (buffer == NULL) {
 #ifdef PRINT_ERRORS
         debug_log("ERROR: Failed to allocate memory for pure in-memory sort\n");
@@ -7573,7 +8577,7 @@ file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) 
 
     int records_read = 0;
     while (exec(op->input) && records_read < record_count) {
-        memcpy((char *)buffer + records_read * data->recordSize,
+        memcpy((char*)buffer + records_read * data->recordSize,
                op->input->recordBuffer,
                data->recordSize);
         records_read++;
@@ -7599,7 +8603,7 @@ file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) 
     debug_log("DEBUG: Pure in-memory sort completed successfully\n");
 #endif
 
-    file_iterator_state_t *iteratorState = malloc(sizeof(file_iterator_state_t));
+    file_iterator_state_t* iteratorState = malloc(sizeof(file_iterator_state_t));
     if (iteratorState == NULL) {
 #ifdef PRINT_ERRORS
         debug_log("ERROR: Failed to allocate iterator state\n");
@@ -7631,7 +8635,7 @@ file_iterator_state_t *startPureMemorySort(sortData *data, embedDBOperator *op) 
  * @param file              The file being written to
  * @return int8_t
  */
-int8_t writePageWithHeader(void *buffer, const uint32_t blockIndex, const uint16_t numberOfValues, const uint32_t pageSize, const embedDBFileInterface *fileInterface, void *file) {
+int8_t writePageWithHeader(void* buffer, const uint32_t blockIndex, const uint16_t numberOfValues, const uint32_t pageSize, const embedDBFileInterface* fileInterface, void* file) {
     memcpy(buffer, &blockIndex, sizeof(uint32_t));
     memcpy(buffer + sizeof(uint32_t), &numberOfValues, sizeof(uint16_t));
 
@@ -7658,7 +8662,7 @@ int8_t writePageWithHeader(void *buffer, const uint32_t blockIndex, const uint16
  * @return uint32_t     The total number of records written or 0 if an error occurs
  *
  */
-uint32_t loadRowData(sortData *data, embedDBOperator *op, void *unsortedFile) {
+uint32_t loadRowData(sortData* data, embedDBOperator* op, void* unsortedFile) {
     uint32_t count = 0;
     uint32_t blockIndex = 0;
     uint16_t valuesPerPage = (PAGE_SIZE - BLOCK_HEADER_SIZE) / data->recordSize;
@@ -7668,7 +8672,7 @@ uint32_t loadRowData(sortData *data, embedDBOperator *op, void *unsortedFile) {
               PAGE_SIZE, BLOCK_HEADER_SIZE, data->recordSize, valuesPerPage);
 #endif
 
-    void *buffer = malloc(PAGE_SIZE);
+    void* buffer = malloc(PAGE_SIZE);
 
     if (buffer == NULL) {
 #ifdef PRINT_ERRORS
@@ -7702,24 +8706,24 @@ uint32_t loadRowData(sortData *data, embedDBOperator *op, void *unsortedFile) {
         }
 
         // Write data to buffer
-        memcpy((uint8_t *)buffer + rowOffset, op->input->recordBuffer, data->recordSize);
+        memcpy((uint8_t*)buffer + rowOffset, op->input->recordBuffer, data->recordSize);
 #ifdef DEBUG
         if (count < 10) {
             debug_log("DEBUG loadRowData record %d: ", count);
             for (int i = 0; i < data->recordSize; i++) {
-                debug_log("%02x ", ((uint8_t *)op->input->recordBuffer)[i]);
+                debug_log("%02x ", ((uint8_t*)op->input->recordBuffer)[i]);
             }
             debug_log("\n");
 
             // Also show what we wrote to the buffer
             debug_log("DEBUG wrote to buffer at offset %d: ", rowOffset);
             for (int i = 0; i < data->recordSize; i++) {
-                debug_log("%02x ", ((uint8_t *)buffer)[rowOffset + i]);
+                debug_log("%02x ", ((uint8_t*)buffer)[rowOffset + i]);
             }
             debug_log("\n");
         }
         if (count < 10 || count % 1000 == 0) {
-            int32_t *keyPtr = (int32_t *)(op->input->recordBuffer + data->keyOffset);
+            int32_t* keyPtr = (int32_t*)(op->input->recordBuffer + data->keyOffset);
             debug_log("DEBUG loadRowData: count=%d, rowOffset=%d, key=%d\n", count, rowOffset, *keyPtr);
         }
 #endif
@@ -7756,8 +8760,8 @@ uint32_t loadRowData(sortData *data, embedDBOperator *op, void *unsortedFile) {
  *
  * @param op The previous operator that will feed row data
  */
-void prepareSort(embedDBOperator *op) {
-    sortData *data = op->state;
+void prepareSort(embedDBOperator* op) {
+    sortData* data = op->state;
     data->keyOffset = getColOffsetFromSchema(op->schema, data->colNum);
     data->recordSize = getRecordSizeFromSchema(op->schema);
     data->keySize = op->schema->columnSizes[data->colNum];
@@ -7782,11 +8786,11 @@ void prepareSort(embedDBOperator *op) {
         return;
     }
 
-    char *tmp1 = data->fileInterface->tempFilePath();
-    char *tmp2 = data->fileInterface->tempFilePath();
+    char* tmp1 = data->fileInterface->tempFilePath();
+    char* tmp2 = data->fileInterface->tempFilePath();
 
-    void *unsortedFile = data->fileInterface->setup(tmp1);
-    void *sortedFile = data->fileInterface->setup(tmp2);
+    void* unsortedFile = data->fileInterface->setup(tmp1);
+    void* sortedFile = data->fileInterface->setup(tmp2);
     free(tmp1);
     free(tmp2);
 
@@ -7809,7 +8813,7 @@ void prepareSort(embedDBOperator *op) {
     // Load row data
     data->count = loadRowData(data, op, unsortedFile);
     // Start sorting
-    file_iterator_state_t *iteratorState = startSort(data, unsortedFile, sortedFile);
+    file_iterator_state_t* iteratorState = startSort(data, unsortedFile, sortedFile);
     if (iteratorState == NULL) {
 #ifdef PRINT_ERRORS
         debug_log("ERROR: Sort failed");
@@ -7836,7 +8840,7 @@ void prepareSort(embedDBOperator *op) {
  * @param count                     The total number of records stored in unsortedFile
  * @return file_iterator_state_t*   An iterator that is used to retrieve the sorted records
  */
-file_iterator_state_t *startSort(sortData *data, void *unsortedFile, void *sortedFile) {
+file_iterator_state_t* startSort(sortData* data, void* unsortedFile, void* sortedFile) {
     // Initialize external_sort_t structure
     external_sort_t es;
     es.key_size = data->keySize;
@@ -7849,8 +8853,8 @@ file_iterator_state_t *startSort(sortData *data, void *unsortedFile, void *sorte
 
     const int buffer_max_pages = 4;
 
-    char *buffer = malloc(buffer_max_pages * es.page_size + es.record_size);
-    char *tuple_buffer = buffer + es.page_size * buffer_max_pages;
+    char* buffer = malloc(buffer_max_pages * es.page_size + es.record_size);
+    char* tuple_buffer = buffer + es.page_size * buffer_max_pages;
 
     if (buffer == NULL) {
 #ifdef PRINT_ERRORS
@@ -7860,7 +8864,7 @@ file_iterator_state_t *startSort(sortData *data, void *unsortedFile, void *sorte
     }
 
     // Prepare the file iterator data for sorting
-    file_iterator_state_t *iteratorState = malloc(sizeof(file_iterator_state_t));
+    file_iterator_state_t* iteratorState = malloc(sizeof(file_iterator_state_t));
     if (iteratorState == NULL) {
 #ifdef PRINT_ERRORS
         debug_log("Error: SORT: iterator malloc failed\n");
@@ -7925,8 +8929,8 @@ file_iterator_state_t *startSort(sortData *data, void *unsortedFile, void *sorte
  * @param buffer    A buffer that is the size of one record
  * @return uint8_t  0: if read was successful. other wise none zero
  */
-uint8_t readNextRecord(void *data, void *buffer) {
-    file_iterator_state_t *iteratorState = ((sortData *)data)->fileIterator;
+uint8_t readNextRecord(void* data, void* buffer) {
+    file_iterator_state_t* iteratorState = ((sortData*)data)->fileIterator;
 
     if (iteratorState->recordsRead >= iteratorState->totalRecords) {
         return 1;  // No more records left to read
@@ -7939,7 +8943,7 @@ uint8_t readNextRecord(void *data, void *buffer) {
         uint32_t seekOffset = iteratorState->resultFile + (iteratorState->currentRecord / recordPerPage) * PAGE_SIZE;
 
         iteratorState->fileInterface->seek(seekOffset, iteratorState->file);
-        iteratorState->fileInterface->readRel(((sortData *)data)->readBuffer, PAGE_SIZE, 1, iteratorState->file);
+        iteratorState->fileInterface->readRel(((sortData*)data)->readBuffer, PAGE_SIZE, 1, iteratorState->file);
 
 #ifdef DEBUG
         if (iteratorState->recordsRead == 0 || iteratorState->recordsRead % 1000 == 0) {
@@ -7948,7 +8952,7 @@ uint8_t readNextRecord(void *data, void *buffer) {
         }
 #endif
 
-        if (((sortData *)data)->fileInterface->error(iteratorState->file)) {
+        if (((sortData*)data)->fileInterface->error(iteratorState->file)) {
 #ifdef PRINT_ERRORS
             debug_log("ERROR: SORT: next record read failed");
 #endif
@@ -7958,7 +8962,7 @@ uint8_t readNextRecord(void *data, void *buffer) {
 
     // Copy result to output buffer
     uint16_t valuesInPage;
-    memcpy(&valuesInPage, ((sortData *)data)->readBuffer + sizeof(uint32_t),
+    memcpy(&valuesInPage, ((sortData*)data)->readBuffer + sizeof(uint32_t),
            sizeof(uint16_t));
     uint32_t recordIndexInPage = iteratorState->currentRecord % recordPerPage;
 #ifdef DEBUG
@@ -7969,23 +8973,23 @@ uint8_t readNextRecord(void *data, void *buffer) {
         return 1;
     }
     uint32_t copyOffset = BLOCK_HEADER_SIZE + iteratorState->recordSize * recordIndexInPage;
-    memcpy(buffer, ((sortData *)data)->readBuffer + copyOffset, iteratorState->recordSize);
+    memcpy(buffer, ((sortData*)data)->readBuffer + copyOffset, iteratorState->recordSize);
 
 #ifdef DEBUG
     if (iteratorState->recordsRead < 10 || iteratorState->recordsRead % 1000 == 0) {
-        int32_t *keyPtr = (int32_t *)(buffer + ((sortData *)data)->keyOffset);
+        int32_t* keyPtr = (int32_t*)(buffer + ((sortData*)data)->keyOffset);
         debug_log("DEBUG readNextRecord: recordsRead=%d, currentRecord=%d, pageIdx=%d, recordInPage=%d, copyOffset=%d, key=%d\n",
                   iteratorState->recordsRead, iteratorState->currentRecord, iteratorState->currentRecord / recordPerPage,
                   recordIndexInPage, copyOffset, *keyPtr);
         uint32_t blockIdx;
-        memcpy(&blockIdx, ((sortData *)data)->readBuffer, sizeof(uint32_t));
+        memcpy(&blockIdx, ((sortData*)data)->readBuffer, sizeof(uint32_t));
         debug_log("READ PAGE hdr: blockIdx=%u values=%u\n",
                   blockIdx, valuesInPage);
         debug_log("PAGE HEADER: page=%d values=%d\n",
                   iteratorState->currentRecord / recordPerPage,
                   valuesInPage);
-        int32_t *key0 = (int32_t *)(((sortData *)data)->readBuffer + BLOCK_HEADER_SIZE + ((sortData *)data)->keyOffset);
-        int32_t *keyLast = (int32_t *)(((sortData *)data)->readBuffer + BLOCK_HEADER_SIZE + (recordPerPage - 1) * iteratorState->recordSize + ((sortData *)data)->keyOffset);
+        int32_t* key0 = (int32_t*)(((sortData*)data)->readBuffer + BLOCK_HEADER_SIZE + ((sortData*)data)->keyOffset);
+        int32_t* keyLast = (int32_t*)(((sortData*)data)->readBuffer + BLOCK_HEADER_SIZE + (recordPerPage - 1) * iteratorState->recordSize + ((sortData*)data)->keyOffset);
         debug_log("  First key on page: %d, Last key on page: %d\n", *key0, *keyLast);
     }
 #endif
@@ -8003,7 +9007,7 @@ uint8_t readNextRecord(void *data, void *buffer) {
     return 0;
 }
 
-void closeSort(file_iterator_state_t *iteratorState) {
+void closeSort(file_iterator_state_t* iteratorState) {
     if (iteratorState->file != NULL) {
         iteratorState->fileInterface->close(iteratorState->file);
         if (iteratorState->fileInterface->removeFile) {

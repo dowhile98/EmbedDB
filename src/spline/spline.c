@@ -35,8 +35,10 @@
 
 #include "spline.h"
 
-#include <assert.h>
+#include <inttypes.h>
+#ifndef EMBEDDB_NO_STDIO
 #include <stdio.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -338,21 +340,25 @@ void splineBuild(spline *spl, void **data, id_t size, size_t maxError) {
  * @param    spl     Spline structure
  */
 void splinePrint(spline *spl) {
+#ifndef EMBEDDB_NO_STDIO
     if (spl == NULL) {
         printf("No spline to print.\n");
         return;
     }
-    printf("Spline max error (%u):\n", spl->maxError);
-    printf("Spline points (%lu):\n", spl->count);
+    printf("Spline max error (%" PRIu32 "):\n", spl->maxError);
+    printf("Spline points (%zu):\n", spl->count);
     uint64_t keyVal = 0;
     uint32_t page = 0;
     for (id_t i = 0; i < spl->count; i++) {
         void *point = splinePointLocation(spl, i);
         memcpy(&keyVal, point, spl->keySize);
         memcpy(&page, (int8_t *)point + spl->keySize, sizeof(uint32_t));
-        printf("[%u]: (%lu, %d)\n", i, keyVal, page);
+        printf("[%" PRIu32 "]: (%" PRIu64 ", %" PRIu32 ")\n", i, keyVal, page);
     }
     printf("\n");
+#else
+    (void)spl;
+#endif
 }
 
 /**

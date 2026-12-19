@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
-project(embeddb LANGUAGES C)
+project(embeddb LANGUAGES C CXX)
 
 option(EMBEDDB_BUILD_QUERY_INTERFACE "Build query-interface (activeRules, advancedQueries, schema, sort)" ON)
 option(EMBEDDB_NO_STDLIB_MALLOC "Disable fallback to stdlib malloc/free (requires injected embedDBAllocator)" OFF)
+option(EMBEDDB_NO_STDIO "Disable stdio/printf diagnostics for minimal MCU footprint" OFF)
 option(EMBEDDB_PRINT_ERRORS "Enable EmbedDB printf error diagnostics" OFF)
+option(EMBEDDB_BUILD_TESTS "Build and register EmbedDB core CTest unit suites" OFF)
 
 set(EMBEDDB_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/embedDB/embedDB.c
@@ -44,14 +46,35 @@ if(EMBEDDB_NO_STDLIB_MALLOC)
     target_compile_definitions(embeddb PUBLIC EMBEDDB_NO_STDLIB_MALLOC)
 endif()
 
-if(EMBEDDB_PRINT_ERRORS)
+if(EMBEDDB_NO_STDIO)
+    target_compile_definitions(embeddb PUBLIC EMBEDDB_NO_STDIO)
+endif()
+
+if(EMBEDDB_PRINT_ERRORS AND NOT EMBEDDB_NO_STDIO)
     target_compile_definitions(embeddb PUBLIC PRINT_ERRORS)
 endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(embeddb PRIVATE -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-format)
+    if(EMBEDDB_BUILD_QUERY_INTERFACE)
+        target_compile_options(embeddb PRIVATE -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-format)
+    else()
+        target_compile_options(embeddb PRIVATE -Wall -Wextra)
+    endif()
 endif()
 
-if(UNIX AND NOT CMAKE_CROSSCOMPILING)
-    target_link_libraries(embeddb PUBLIC m)
+if(EMBEDDB_BUILD_TESTS)
+    include(CTest)
+    enable_testing()
+
+    add_library(embeddb_unity STATIC ${CMAKE_CURRENT_SOURCE_DIR}/lib/Unity-Desktop/src/unity.c)
+    target_include_directories(embeddb_unity PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/lib/Unity-Desktop/src)
+
+    function(embeddb_add_core_test TEST_NAME TEST_SRC)
+        add_executable(${TEST_NAME} ${TEST_SRC})
+        target_link_libraries(${TEST_NAME} PRIVATE embeddb embeddb_unity)
+        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    endfunction()
+
+    embeddb_add_core_test(test_embedDB_hardening ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedDB_hardening/test_embedDB_hardening.cpp)
+    embeddb_add_core_test(test_embedDB_features ${CMAKE_CURRENT_SOURCE_DIR}/test/test_embedDB_features/test_embedDB_features.cpp)
 endif()

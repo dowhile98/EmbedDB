@@ -40,11 +40,15 @@
 extern "C" {
 #endif
 
-#include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#ifndef EMBEDDB_NO_STDIO
 #include <stdio.h>
+#endif
+#ifndef EMBEDDB_NO_STDLIB_MALLOC
 #include <stdlib.h>
+#endif
 
 #include "../spline/spline.h"
 
@@ -629,6 +633,29 @@ int8_t embedDBCompareUInt64(void *a, void *b);
  * @brief	Unaligned-safe signed 32-bit key/data comparator.
  */
 int8_t embedDBCompareInt32(void *a, void *b);
+
+/**
+ * @brief	Build a strictly monotonic composite 64-bit key from a base timestamp.
+ *
+ * Shifts @p baseTimestamp left by @p seqBits (e.g. 16 bits for 65536 events/sec).
+ * If @p hasLastKey is true and the shifted timestamp is <= @p lastKey (same-second
+ * burst or RTC/NTP clock rollback), returns @p lastKey + 1 to guarantee ascending order.
+ *
+ * @param	baseTimestamp	Base timestamp (e.g., Unix epoch seconds)
+ * @param	seqBits			Number of low sequence bits (0..31)
+ * @param	lastKey			Previously inserted key (ignored if !hasLastKey)
+ * @param	hasLastKey		Whether @p lastKey is valid
+ * @return	Strictly monotonic uint64_t key
+ */
+static inline uint64_t embedDBMakeMonotonicKey(uint64_t baseTimestamp, uint8_t seqBits,
+                                               uint64_t lastKey, bool hasLastKey) {
+    uint8_t shift = (seqBits < 32U) ? seqBits : 31U;
+    uint64_t candidate = baseTimestamp << shift;
+    if (hasLastKey && candidate <= lastKey) {
+        return lastKey + 1ULL;
+    }
+    return candidate;
+}
 
 #ifdef __cplusplus
 }

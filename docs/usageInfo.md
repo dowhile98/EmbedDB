@@ -37,8 +37,8 @@ embedDBState* state = (embedDBState*) malloc(sizeof(embedDBState));
 
 These attributes are only for fixed-size data/keys. If you require variable-sized records, see below.
 
-- **Key Size**: Maximum allowed up to 8 bytes.
-- **Data Size**: No limit, but at least one record can fit on a page after the header.
+- **Key Size**: 1 to 8 bytes (`uint8_t`).
+- **Data Size**: Up to `pageSize - headerSize - keySize` (`uint16_t`; records larger than 127 bytes are supported).
 
 ```c
 state->keySize = 4;  
@@ -128,6 +128,8 @@ state->parameters = EMBEDDB_USE_BMAP | EMBEDDB_USE_INDEX | EMBEDDB_USE_VDATA;
 - `EMBEDDB_USE_MAX_MIN` - Includes the max and min records in each page header.
 - `EMBEDDB_USE_VDATA` - Enables including variable-sized data with each record.
 - `EMBEDDB_RESET_DATA` - Disables data recovery.
+- `EMBEDDB_RECORD_LEVEL_CONSISTENCY` - Persists each write to a temporary RLC page for power-loss durability.
+- `EMBEDDB_USE_CRC` - Adds a 4-byte IEEE CRC-32 to every data page header; `readPage` returns `EMBEDDB_ERR_CORRUPT` on bit-flips or torn writes, and RLC recovery automatically falls back to the last intact page.
 
 *Note: If `EMBEDDB_RESET_DATA` is not enabled, embedDB will check if the file already exists, and if it does, it will attempt at recovering the data.*
 
@@ -656,6 +658,44 @@ Flush the EmbedDB buffer to write the currently buffered page to storage manuall
 
 ```c
 embedDBFlush(state);
+```
+
+## Reverse Iteration (Descending Key Order)
+
+To read records from newest to oldest without buffering the entire result set:
+
+```c
+embedDBIterator it = {0};
+it.minKey = &fromKey; /* optional */
+it.maxKey = &toKey;   /* optional */
+
+embedDBInitReverseIterator(state, &it);
+while (embedDBPrev(state, &it, &keyOut, dataOut) == 1) {
+    /* Process records in strictly descending key order */
+}
+embedDBCloseIterator(&it);
+```
+
+## Native Retention Pruning, Reset, and Metadata
+
+```c
+/* Erase full blocks whose keys are all strictly less than cutoffKey */
+uint32_t prunedPages = 0;
+embedDBPruneBeforeKey(state, &cutoffKey, &prunedPages);
+
+/* Query O(1) counts, key bounds, and structured stats (no stdio required) */
+uint64_t total = embedDBGetRecordCount(state);
+uint64_t minK = 0, maxK = 0, lastK = 0;
+embedDBGetLastKey(state, &lastK);
+embedDBGetKeyRange(state, &minK, &maxK);
+embedDBStats stats;
+embedDBGetStats(state, &stats);
+
+/* Build strictly monotonic 64-bit composite keys (safe against bursts & clock rollback) */
+uint64_t nextKey = embedDBMakeMonotonicKey(epochSeconds, 16, lastK, hasLastKey);
+
+/* Truncate and reset an active instance in-place without freeing/reallocating memory */
+embedDBReset(state);
 ```
 
 ## Disposing of EmbedDB state
